@@ -121,6 +121,14 @@ const {
   shouldAbandonStaleUnfilled,
   shouldClearFalseOpgFill,
 } = require('../lib/ibkr/held-row');
+const {
+  loadCoverQueue,
+  saveCoverQueue,
+  queuedJobs,
+  recordCoverFill,
+  sessionDue: coverSessionDue,
+} = require('../lib/ibkr/cover-queue');
+const COVER_QUEUE_FILE = path.join(__dirname, 'cover-queue.json');
 const { admitPolledEntries } = require('./account-summary-refresh');
 const { partitionStaleRetries } = require('../lib/schedule/entry-cutoff');
 const {
@@ -1561,6 +1569,11 @@ function absorbOneOffInbox(state) {
 async function main() {
   const state = loadState();
   absorbOneOffInbox(state);
+  for (const job of queuedJobs(loadCoverQueue(COVER_QUEUE_FILE))) {
+    log('cover queue', job.status, job.ticker, job.action, job.qty, job.session,
+      'avgCostBefore=' + job.avgCostBefore, job.avgCostCcy || '',
+      job.orderId ? ('oid=' + job.orderId) : 'oid=(not sent)');
+  }
   log(`Bridge start | AlphaSignal=${BASE} | IB=${HOST}:${PORT} clientId=${CLIENT_ID} | execPool=${EXEC_POOL_SIZE} from ${EXEC_POOL_START} | dryRun=${DRY} | outsideRth=${ORDER_OUTSIDE_RTH} | risk/trade=${(RISK_SIZING_LIMITS.riskPct * 100).toFixed(2)}% NLV`);
   log(`SETUP_BOOK_ENABLED=${process.env.SETUP_BOOK_ENABLED === '1' ? '1' : '0'} SETUP_BOOK_PAPER_EXECUTION=${SETUP_BOOK_PAPER_EXECUTION ? '1' : '0'} role=${LIVE_ROLE ? 'live' : 'paper'} account=${ACCOUNT || '(unset)'}`);
   log(`Reconcile every ${(SWEEP_MS / 60000).toFixed(0)}m | Telegram alerts=${telegramConfigured() ? 'ON' : 'OFF (set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)'}`
@@ -2163,6 +2176,37 @@ async function main() {
         const orderId = Number(exec.orderId);
         const oa = orderAvgFill.get(orderId) || {};
         const px = pickFillPrice(exec.price, oa.avgFillPrice, oa.lastFillPrice, contract);
+        const coverBody = loadCoverQueue(COVER_QUEUE_FILE);
+        const coverJob = recordCoverFill(coverBody, orderId, exec, px);
+        if (coverJob) {
+          saveCoverQueue(COVER_QUEUE_FILE, coverBody);
+          const fillQty = Number(exec.shares) || 0;
+          log('cover fill', coverJob.ticker, fillQty + '@' + px,
+            'avgCostBefore=' + coverJob.avgCostBefore, coverJob.avgCostCcy || '');
+          state.pendingReports = state.pendingReports || [];
+          state.pendingReports.push({
+            kind: 'exec',
+            execId: String(exec.execId),
+            key: coverJob.key,
+            ticker: coverJob.ticker,
+            hz: coverJob.hz || 'short',
+            side: 'buy',
+            role: 'flatten',
+            orderId,
+            qty: fillQty,
+            price: Number(px) || 0,
+            currency: coverJob.currency || 'USD',
+            ccyScale: 1,
+            fillOrderType: 'MKT',
+            orderType: 'MKT',
+            recon: 'approved-cover',
+            avgCostBefore: coverJob.avgCostBefore,
+            account: ACCOUNT || '',
+            time: new Date().toISOString(),
+          });
+          saveState(state);
+          return;
+        }
         // Historical pull buffer (reqExecutions). IB may tag them with the
         // request id, or with -1/0; only skip live posting for the matching id.
         if (_execHistReqId != null && (
@@ -9096,9 +9140,73 @@ async function main() {
 
   let lastSweep = 0;
   let lastMarks = 0;
+  let lastCoverAttempt = 0;
+  async function fireDueCovers() {
+    if (!positionsReady || DRY || !ib) return;
+    if (Date.now() - lastCoverAttempt < 20000) return;
+    lastCoverAttempt = Date.now();
+    const body = loadCoverQueue(COVER_QUEUE_FILE);
+    let changed = false;
+    let working = null;
+    for (const job of body.jobs) {
+      if (!job || job.status !== 'queued') continue;
+      if (!coverSessionDue(job.session, new Date())) continue;
+      if (job.blockIfOrder) {
+        if (!working) working = await listWorkingOrders();
+        if ((working || []).some(o => Number(o.orderId) === Number(job.blockIfOrder))) {
+          log('cover hold', job.ticker, 'order', job.blockIfOrder, 'still working');
+          continue;
+        }
+      }
+      const held = heldForContract({
+        conId: job.conId, symbol: job.symbol, currency: job.currency, secType: 'STK',
+      });
+      if (!held) {
+        log('cover wait', job.ticker, 'position not in snapshot yet');
+        continue;
+      }
+      const pos = Number(held.pos);
+      if (!(pos < 0)) {
+        log('cover skip', job.ticker, 'pos', pos);
+        job.status = 'skipped';
+        job.skipReason = 'not-short';
+        changed = true;
+        continue;
+      }
+      const qty = Math.min(Number(job.qty) || 0, Math.abs(pos));
+      if (!(qty > 0)) continue;
+      const orderId = nid();
+      job.orderId = orderId;
+      job.sentQty = qty;
+      job.status = 'sent';
+      job.sentAt = new Date().toISOString();
+      changed = true;
+      saveCoverQueue(COVER_QUEUE_FILE, body);
+      transmitOrder(orderId, {
+        symbol: job.symbol,
+        secType: 'STK',
+        exchange: 'SMART',
+        primaryExch: job.primaryExch,
+        currency: job.currency,
+        conId: job.conId,
+      }, {
+        orderId,
+        action: job.action || 'BUY',
+        orderType: 'MKT',
+        totalQuantity: qty,
+        tif: 'DAY',
+        outsideRth: false,
+        transmit: true,
+      }, 'approved cover ' + job.ticker);
+      log('cover sent', job.ticker, job.action, qty, 'MKT', 'oid=' + orderId,
+        'avgCostBefore=' + job.avgCostBefore, job.avgCostCcy || '');
+    }
+    if (changed) saveCoverQueue(COVER_QUEUE_FILE, body);
+  }
   for (;;) {
     try { await pollOnce(); }
     catch (e) { log('poll error', e.message); }
+    await fireDueCovers().catch(e => log('cover queue error', e.message));
     if (Date.now() - lastMarks > 10000) {
       lastMarks = Date.now();
       await flushMarks().catch(e => log('marks error', e.message));

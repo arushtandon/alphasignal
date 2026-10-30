@@ -7,15 +7,15 @@
  *
  *   PH   BUY 11  at the US cash open (tonight)
  *   SNDK BUY 1   at the US cash open
- *   6758 BUY 300 at the TSE open, only after order 59148332 is gone
- *   0322 BUY 2000 at the SEHK open
+ * Monday 6758.T and 0322.HK covers are in the bridge cover-queue.json,
+ * not here, so a reboot does not drop them.
  * 4519.T is not covered.
  */
 
 const fs = require('fs');
 const path = require('path');
 const { IBApi, EventName } = require('@stoqey/ib');
-const { usCashDue, tseCashDue, sehkCashDue } = require('../lib/ibkr/cover-schedule');
+const { usCashDue } = require('../lib/ibkr/cover-schedule');
 
 const HOST = process.env.IBKR_HOST || '127.0.0.1';
 const PORT = parseInt(process.env.IBKR_PORT || '4002', 10);
@@ -31,19 +31,12 @@ const JOBS = [
   {
     id: 'PH', symbol: 'PH', conId: 11094, currency: 'USD', primaryExch: 'NYSE',
     qty: 11, due: usCashDue, key: 'PH|short|Mon Aug 24 2026', ticker: 'PH',
+    avgCostBefore: 960.50497275,
   },
   {
     id: 'SNDK', symbol: 'SNDK', conId: 760250490, currency: 'USD', primaryExch: 'NASDAQ',
     qty: 1, due: usCashDue, key: 'SNDK|short|Tue Aug 25 2026', ticker: 'SNDK',
-  },
-  {
-    id: '6758', symbol: '6758', conId: 13905705, currency: 'JPY', primaryExch: 'TSEJ',
-    qty: 300, due: tseCashDue, key: '6758.T|short|Mon Sep 07 2026', ticker: '6758.T',
-    blockIfOrder: 59148332,
-  },
-  {
-    id: '0322', symbol: '322', conId: 3884574, currency: 'HKD', primaryExch: 'SEHK',
-    qty: 2000, due: sehkCashDue, key: '0322.HK|short|Mon Aug 31 2026', ticker: '0322.HK',
+    avgCostBefore: 1416.3674,
   },
 ];
 
@@ -139,16 +132,19 @@ function connect() {
 function readPosition(ib, conId) {
   return new Promise(resolve => {
     let qty = null;
-    const t = setTimeout(() => resolve(qty), 5000);
-    const onPos = (_a, contract, pos) => {
-      if (Number(contract && contract.conId) === Number(conId)) qty = Number(pos) || 0;
+    let avg = null;
+    const t = setTimeout(() => resolve({ qty, avg }), 5000);
+    const onPos = (_a, contract, pos, avgCost) => {
+      if (Number(contract && contract.conId) !== Number(conId)) return;
+      qty = Number(pos) || 0;
+      if (Number(avgCost) > 0) avg = Number(avgCost);
     };
     ib.on(EventName.position, onPos);
     ib.reqPositions();
     ib.once(EventName.positionEnd, () => {
       clearTimeout(t);
       try { ib.cancelPositions(); } catch (_) {}
-      resolve(qty);
+      resolve({ qty, avg });
     });
   });
 }
@@ -184,13 +180,15 @@ async function recordFill(job, exec) {
     fillOrderType: 'MKT',
     orderType: 'MKT',
     recon: 'approved-cover',
+    avgCostBefore: job.avgCostBefore,
     account: ACCOUNT,
     time: new Date().toISOString(),
   };
   appendInbox(report);
   try {
     const resp = await postReport(report);
-    log('ledger', job.id, report.execId, report.qty + '@' + report.price, JSON.stringify({
+    log('ledger', job.id, report.execId, report.qty + '@' + report.price,
+      'avgCostBefore=' + job.avgCostBefore, job.currency, JSON.stringify({
       stored: resp && resp.stored, dup: resp && (resp.skippedDup != null ? resp.skippedDup : resp.skipped),
     }));
   } catch (e) {
@@ -207,11 +205,14 @@ async function runJob(job, progress) {
     if (Number(contract && contract.conId) !== job.conId) return;
     if (String(exec.side || '').toUpperCase() !== 'BOT') return;
     fills.push(exec);
-    log('exec', job.id, exec.execId, exec.shares + '@' + exec.price, 'oid=' + exec.orderId);
+    log('exec', job.id, exec.execId, exec.shares + '@' + exec.price,
+      'avgCostBefore=' + job.avgCostBefore, job.currency, 'oid=' + exec.orderId);
   });
   try {
-    const pos = await readPosition(ib, job.conId);
-    log('position', job.id, pos);
+    const snap = await readPosition(ib, job.conId);
+    const pos = snap && snap.qty;
+    if (snap && Number(snap.avg) > 0) job.avgCostBefore = snap.avg;
+    log('position', job.id, pos, 'avgCostBefore=' + job.avgCostBefore, job.currency);
     if (!(Number(pos) < 0)) {
       log('skip', job.id, 'not short');
       progress[job.id] = { done: true, reason: 'not-short', pos, at: new Date().toISOString() };

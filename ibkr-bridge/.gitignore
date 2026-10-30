@@ -11,3 +11,4 @@ bridge-state-live.sqlite-wal
 local-secrets.ps1
 *.log
 one-off-inbox.json
+cover-queue.json
