@@ -90,6 +90,9 @@ assert.strictEqual(futuresExpired(nov, now), false);
 assert.strictEqual(preferLiveFuturesContract(nov, oct, now), nov,
   'expired Oct ghost must not replace Nov portfolio mark');
 assert.strictEqual(preferLiveFuturesContract(oct, nov, now), nov);
+const stockA = { secType: 'STK', symbol: 'NVDA', conId: 1 };
+const stockB = { secType: 'STK', symbol: 'NVDA', conId: 1 };
+assert.strictEqual(preferLiveFuturesContract(stockA, stockB, now), stockA);
 
 assert.strictEqual(keepHeldSpecOnRoll('BZ=F', { symbol: 'BZ', multiplier: 1000 }, 87.44), false,
   'full-size Brent (~$87k) must roll onto the mini, not another BZ×1000');

@@ -86,6 +86,14 @@ test('empty morning retries at 06:30 and 07:00, then alerts only after the 07:00
   assert.equal(second.alertAfter, true);
   assert.equal(shouldAlertEmptyMorning('morning-retry-0700', 13, 0), true);
   assert.equal(shouldAlertEmptyMorning('morning-retry-0700', 13, 13), false);
+  const noon = morningRetryDecision({
+    minutes: 12 * 60,
+    plans: 13,
+    cards: 0,
+    done: { '0630': true, '0700': true, '0900': true },
+  });
+  assert.equal(noon.slot, '1200');
+  assert.equal(noon.retry, true);
 });
 
 test('JAPAN_SHORT_MR stays in the book and is paused', () => {

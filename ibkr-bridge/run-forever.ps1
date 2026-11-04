@@ -8,6 +8,26 @@
 $ErrorActionPreference = "Continue"
 Set-Location $PSScriptRoot
 
+# One supervisor per machine. A lock file works across the logon task and
+# the Watch task even when they run in different Windows sessions (a named
+# mutex does not, and both were starting clientId 27).
+$lockPath = Join-Path $PSScriptRoot 'run-forever.lock'
+if (Test-Path $lockPath) {
+  $oldPid = 0
+  [void][int]::TryParse((Get-Content $lockPath -ErrorAction SilentlyContinue | Select-Object -First 1), [ref]$oldPid)
+  $old = if ($oldPid -gt 0) { Get-Process -Id $oldPid -ErrorAction SilentlyContinue } else { $null }
+  if ($old -and $old.ProcessName -match 'powershell|pwsh') {
+    $logDir = Join-Path $PSScriptRoot 'logs'
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $log = Join-Path $logDir ("bridge-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
+    $msg = (Get-Date -Format o) + " [run-forever] another supervisor already holds lock pid=$oldPid - this instance is exiting so clientId 27 is not taken twice"
+    try { Add-Content -Path $log -Value $msg -ErrorAction SilentlyContinue } catch {}
+    Write-Host $msg
+    exit 0
+  }
+}
+Set-Content -Path $lockPath -Value $PID -Encoding ascii
+
 # One supervisor per machine. A second window (or the Watch task racing a
 # logon start) used to connect clientId 27, get kicked, and exit 75 in a loop.
 $mutexName = 'Global\AlphaSignalPaperBridge'

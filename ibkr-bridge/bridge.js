@@ -1591,6 +1591,7 @@ async function main() {
   if (!state.orderClients || typeof state.orderClients !== 'object') state.orderClients = {};
   const orderFills = {}; // orderId -> filled qty (from orderStatus) — LOST on restart
   const orderAvgFill = new Map(); // orderId -> { avgFillPrice, lastFillPrice, filled }
+  const lastOrderStatusLog = new Map(); // orderId -> last logged status|filled|remaining
   // Live positions from IB (survives restarts, unlike orderFills). Keyed
   // "SYMBOL|CCY" -> { pos, contract }. Populated by the reqPositions subscription.
   const posMap = new Map();
@@ -1722,7 +1723,7 @@ async function main() {
           row.restoreMustPrint = spec.restoreMustPrint === true;
           row.updated = new Date().toISOString();
           n++;
-          log('USER RESTORE: re-entry exits', spec.key,
+          logOnce('restore-exits-' + spec.key, 'USER RESTORE: re-entry exits', spec.key,
             'ref', row.entry, 'sl', row.stopPx, 'tp1', row.tp1Px,
             'tp2', row.tp2Px, 'model', row.modelEntry);
         }
@@ -2150,7 +2151,10 @@ async function main() {
       }
       const st = String(status || '');
       const watched = rowOwningOrder(state.byKey, orderId);
-      if (watched || st === 'Inactive' || st === 'Filled' || st === 'Cancelled' || st === 'ApiCancelled') {
+      const statusSig = st + '|' + filled + '|' + remaining;
+      if (lastOrderStatusLog.get(orderId) !== statusSig
+        && (watched || st === 'Inactive' || st === 'Filled' || st === 'Cancelled' || st === 'ApiCancelled')) {
+        lastOrderStatusLog.set(orderId, statusSig);
         log('orderStatus', (watched && watched.ticker) || '', 'oid=' + orderId, st,
           'filled=' + filled, 'left=' + remaining, 'avg=' + avgFillPrice);
       }

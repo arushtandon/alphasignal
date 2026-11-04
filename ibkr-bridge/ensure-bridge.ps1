@@ -12,6 +12,13 @@ $running = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-O
   )
 }
 if ($running) { exit 0 }
+$lockPath = Join-Path $Root 'run-forever.lock'
+if (Test-Path $lockPath) {
+  $oldPid = 0
+  [void][int]::TryParse((Get-Content $lockPath -ErrorAction SilentlyContinue | Select-Object -First 1), [ref]$oldPid)
+  $old = if ($oldPid -gt 0) { Get-Process -Id $oldPid -ErrorAction SilentlyContinue } else { $null }
+  if ($old -and $old.ProcessName -match 'powershell|pwsh') { exit 0 }
+}
 $mutexHeld = $false
 foreach ($name in @('Global\AlphaSignalPaperBridge', 'Local\AlphaSignalPaperBridge')) {
   $probe = $null
