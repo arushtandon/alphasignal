@@ -98,6 +98,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const zlib = require('zlib');
 const crypto = require('crypto');
 const Holidays = require('date-holidays');
 const { telegramConfigured, sendTelegramAlert } = require('./telegram');
@@ -516,14 +517,22 @@ function saveState(st) {
 function fetchJson(urlPath) {
   const u = new URL(BASE + urlPath);
   const lib = u.protocol === 'https:' ? https : http;
+  const headers = { 'Accept-Encoding': 'gzip' };
+  if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
   return new Promise((resolve, reject) => {
-    const req = lib.get(u, { headers: TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {} }, res => {
-      let raw = '';
-      res.on('data', c => { raw += c; });
+    const req = lib.get(u, { headers }, res => {
+      const chunks = [];
+      res.on('data', c => { chunks.push(c); });
       res.on('end', () => {
         if (res.statusCode < 200 || res.statusCode >= 300) {
           return reject(new Error(`HTTP ${res.statusCode}`));
         }
+        let buf = Buffer.concat(chunks);
+        if (String(res.headers['content-encoding'] || '').includes('gzip')) {
+          try { buf = zlib.gunzipSync(buf); }
+          catch (e) { return reject(e); }
+        }
+        const raw = buf.toString('utf8');
         try { resolve(JSON.parse(raw)); }
         catch (e) { reject(new Error(`Bad JSON ${res.statusCode}: ${raw.slice(0, 200)}`)); }
       });
@@ -2378,6 +2387,8 @@ async function main() {
             errorTrade: !!(row.errorTrade || isForceErrorKey(key)
               || ERROR_TRADE_TICKERS.has(String(row.ticker || '').toUpperCase())),
             userReentry: row.userReentry === true,
+            setupId: row.setupId || null,
+            setupTag: row.setupTag || null,
             session: phase,
             sessionLabel: sessionLabel(phase),
             time: fillAt
@@ -3302,7 +3313,7 @@ async function main() {
     // (FMP/Yahoo fallbacks) and was stalling the bridge every 10s.
     if (Date.now() - _openTickersCache.at > 120000) {
       try {
-        const t = await fetchJson('/api/ibkr/trades');
+        const t = await fetchJson('/api/ibkr/trades?view=positions');
         _openTickersCache = { at: Date.now(), rows: (t && t.trades) || [] };
       } catch (_) { _openTickersCache.at = Date.now(); }
     }
@@ -5252,7 +5263,7 @@ async function main() {
       // board picks; the backtest did not consult the published board.
       if (!setupBookOrder) {
       try {
-        const hist = await fetchJson('/api/history');
+        const hist = await fetchJson('/api/history?view=actions');
         const rows = Array.isArray(hist) ? hist : [];
         const hz = evt.hz || 'short';
         const keyDay = String(key.split('|')[2] || '');
@@ -5496,7 +5507,7 @@ async function main() {
     if (Date.now() - lastExecRecoverAt < 8 * 60 * 1000) return;
     lastExecRecoverAt = Date.now();
     let serverTrades = null;
-    try { serverTrades = await fetchJson('/api/ibkr/trades'); }
+    try { serverTrades = await fetchJson('/api/ibkr/trades?view=positions'); }
     catch (e) { log('exec-history: trades fetch failed', e.message); return; }
     const need = (serverTrades.trades || []).filter(t => {
       if (!t || !(t.openQty > 0) || !t.key) return false;
@@ -7636,7 +7647,7 @@ async function main() {
       }
       // Prefer live openQty from site fills when available (more accurate).
       try {
-        const tr = await fetchJson('/api/ibkr/trades');
+        const tr = await fetchJson('/api/ibkr/trades?view=positions');
         for (const t of (tr && tr.trades) || []) {
           if (!t || !(t.openQty > 0) || t.errorTrade) continue;
           const y = normalizeYahooTicker(t.ticker);
@@ -7797,7 +7808,7 @@ async function main() {
       // "signal/time exit". Filled trades exit via TP/SL or an explicit server
       // `exit` event only.
       try {
-        const hist = await fetchJson('/api/history');
+        const hist = await fetchJson('/api/history?view=actions');
         const rows = Array.isArray(hist) ? hist : [];
         for (const [key, row] of Object.entries(state.byKey)) {
           if (row.closed || !row.ticker) continue;
@@ -7975,7 +7986,7 @@ async function main() {
       // 0z2. Any market: model-open + IB holds shares but site has no fill →
       // report synthetic entry (fixes KHC "import/fill lag" untracked).
       try {
-        const trFill = await fetchJson('/api/ibkr/trades');
+        const trFill = await fetchJson('/api/ibkr/trades?view=positions');
         const siteOpen = new Set();
         for (const t of (trFill && trFill.trades) || []) {
           if (t && t.openQty > 0 && t.ticker) siteOpen.add(normalizeYahooTicker(t.ticker));
@@ -8872,7 +8883,7 @@ async function main() {
           // Leave re-arm path for Asia chase — but still try to sync ledger if
           // server shows open qty (exec-history above should have closed it).
           try {
-            if (!serverTrades) serverTrades = await fetchJson('/api/ibkr/trades');
+            if (!serverTrades) serverTrades = await fetchJson('/api/ibkr/trades?view=positions');
             const t = (serverTrades.trades || []).find(x => x.key === key);
             if (t && t.openQty > 0) {
               // Do not invent stopPx; wait for next exec-history / yahoo recon.
@@ -8886,7 +8897,7 @@ async function main() {
         row.updated = new Date().toISOString();
         log('RECONCILE: marking', key, 'closed (flat at IB, model exited)');
         try {
-          if (!serverTrades) serverTrades = await fetchJson('/api/ibkr/trades');
+          if (!serverTrades) serverTrades = await fetchJson('/api/ibkr/trades?view=positions');
           const t = (serverTrades.trades || []).find(x => x.key === key);
           if (t && t.openQty > 0) {
             // Prefer portfolio / last mark over stopPx for missed fills.

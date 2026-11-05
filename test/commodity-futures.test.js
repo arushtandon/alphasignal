@@ -93,6 +93,9 @@ assert.strictEqual(preferLiveFuturesContract(oct, nov, now), nov);
 const stockA = { secType: 'STK', symbol: 'NVDA', conId: 1 };
 const stockB = { secType: 'STK', symbol: 'NVDA', conId: 1 };
 assert.strictEqual(preferLiveFuturesContract(stockA, stockB, now), stockA);
+const clA = { secType: 'FUT', localSymbol: 'MCLZ6', lastTradeDateOrContractMonth: '20261120' };
+const clB = { secType: 'FUT', localSymbol: 'MCLZ6', lastTradeDateOrContractMonth: '20261120' };
+assert.strictEqual(preferLiveFuturesContract(clA, clB, now), clA);
 
 assert.strictEqual(keepHeldSpecOnRoll('BZ=F', { symbol: 'BZ', multiplier: 1000 }, 87.44), false,
   'full-size Brent (~$87k) must roll onto the mini, not another BZ×1000');
