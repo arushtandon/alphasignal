@@ -419,7 +419,8 @@ footer{grid-column:2;grid-row:2;text-align:center;padding:1.5rem 1.5rem 3.5rem;b
     <button class="nb" id="nav-analysis" onclick="switchTab('analysis')">Analysis</button>
     <button class="nb" id="nav-history" onclick="switchTab('history')">History</button>
     <button class="nb" id="nav-performance" onclick="switchTab('performance')">Performance</button>
-    <button class="nb" id="nav-ibkr" onclick="switchTab('ibkr')">IBKR</button>
+    <button class="nb" id="nav-ibkr-old" onclick="switchTab('ibkr-old')">IBKR old</button>
+    <button class="nb" id="nav-ibkr-new" onclick="switchTab('ibkr-new')">IBKR new</button>
     <button class="nb" id="nav-moveinfo" onclick="switchTab('moveinfo')">Analysis Info</button>
     <button class="nb" id="nav-live" onclick="switchTab('live')">Live trades</button>
     <div class="key-indicator" id="keyIndicator" style="margin-left:6px;cursor:pointer" title="AI status · click for optional client key" onclick="openQuickStartModal()">
@@ -708,8 +709,8 @@ footer{grid-column:2;grid-row:2;text-align:center;padding:1.5rem 1.5rem 3.5rem;b
     <div id="pane-ibkr" class="pane">
       <div class="ph" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
         <div>
-          <div class="pt">IBKR executions</div>
-          <div id="ibkrPaneSub" style="font-size:10px;color:var(--m1);font-family:'DM Mono',monospace">Paper account book · DU1764495 · read-only fill ledger · MTM every 5s</div>
+          <div class="pt" id="ibkrPaneTitle">IBKR new</div>
+          <div id="ibkrPaneSub" style="font-size:10px;color:var(--m1);font-family:'DM Mono',monospace">Revised logic · setup book from 5 Oct 2026 · balance and margin are the whole paper account</div>
           <div id="ibkrMtmStamp" style="font-size:9px;color:var(--m2);font-family:'DM Mono',monospace;margin-top:3px">MTM: —</div>
         </div>
         <button class="btn" style="font-size:10px;padding:4px 10px" onclick="renderIbkr(true,'paper')">↻ Refresh</button>
@@ -1859,12 +1860,25 @@ function renderTickerView(view){
 }
 function switchTab(t){
   closeMobileSidebar();
-  ['dashboard','analysis','history','performance','ibkr','moveinfo','live'].forEach(id=>{
+  const eraTab = t === 'ibkr-old' || t === 'ibkr-new';
+  const paneId = eraTab ? 'ibkr' : t;
+  if (eraTab) {
+    _ibkrEra = t === 'ibkr-old' ? 'old' : 'new';
+    const title = document.getElementById('ibkrPaneTitle');
+    if (title) title.textContent = _ibkrEra === 'old' ? 'IBKR old' : 'IBKR new';
+  }
+  ['dashboard','analysis','history','performance','moveinfo','live'].forEach(id=>{
     const nav = document.getElementById('nav-'+id);
     const pane = document.getElementById('pane-'+id);
-    if (nav) nav.classList.toggle('act',id===t);
-    if (pane) pane.classList.toggle('vis',id===t);
+    if (nav) nav.classList.toggle('act', id===t);
+    if (pane) pane.classList.toggle('vis', id===paneId);
   });
+  const ibkrPane = document.getElementById('pane-ibkr');
+  if (ibkrPane) ibkrPane.classList.toggle('vis', paneId==='ibkr');
+  const oldNav = document.getElementById('nav-ibkr-old');
+  const newNav = document.getElementById('nav-ibkr-new');
+  if (oldNav) oldNav.classList.toggle('act', t==='ibkr-old');
+  if (newNav) newNav.classList.toggle('act', t==='ibkr-new');
   if(t==='history') {
     renderHist();
     renderSummaryCards('short'); renderPortfolioSummary();
@@ -1891,7 +1905,7 @@ function switchTab(t){
       return refreshHistoryPnl().catch(function(){});
     }).then(renderPerf).catch(function(e){ console.warn(e); renderPerf(); });
   }
-  if(t==='ibkr') startIbkrMtm('paper');
+  if(paneId==='ibkr') startIbkrMtm('paper');
   else if(t==='live') startIbkrMtm('live');
   else stopIbkrMtm();
   if(t==='moveinfo') renderMoveInfo();
@@ -1908,6 +1922,7 @@ let _ibkrMtmQueued = false;
 let _ibkrLastPayload = null;
 let _liveLastPayload = null;
 let _ibkrMtmBook = 'paper';
+let _ibkrEra = 'new';
 function ibkrBookKind(kind) {
   return kind === 'live' ? 'live' : 'paper';
 }
@@ -1917,8 +1932,15 @@ function ibkrBookPfx(kind) {
 function ibkrBookPayload(kind) {
   return ibkrBookKind(kind) === 'live' ? _liveLastPayload : _ibkrLastPayload;
 }
-function ibkrTradesUrl(kind) {
-  return '/api/ibkr/trades?book=' + ibkrBookKind(kind) + '&t=' + Date.now();
+function ibkrTradesUrl(kind, era, view) {
+  const book = ibkrBookKind(kind);
+  let url = '/api/ibkr/trades?book=' + book + '&t=' + Date.now();
+  if (book === 'paper' && era !== '') {
+    const use = era || _ibkrEra;
+    if (use === 'old' || use === 'new') url += '&era=' + encodeURIComponent(use);
+  }
+  if (view === 'mtm' || view === 'positions') url += '&view=' + view;
+  return url;
 }
 function syncIbkrBookChrome(d, kind) {
   kind = ibkrBookKind(kind || (d && d.book));
@@ -1932,7 +1954,17 @@ function syncIbkrBookChrome(d, kind) {
         ? ('Live account book · ' + cur + ' · same analysis as IBKR · MTM every 5s')
         : 'Live account book · blank until go-ahead · no live orders';
     } else {
-      sub.textContent = 'Paper account book · ' + cur + ' · read-only fill ledger · MTM every 5s';
+      const counts = d && d.eraCounts;
+      const n = counts ? (counts[_ibkrEra] || 0) : null;
+      const title = document.getElementById('ibkrPaneTitle');
+      if (title) title.textContent = _ibkrEra === 'old' ? 'IBKR old' : 'IBKR new';
+      sub.textContent = (_ibkrEra === 'old'
+        ? 'Old logic · previous engine, including current-engine cells'
+        : 'Revised logic · setup book from 5 Oct 2026')
+        + (n != null ? (' · ' + n + ' trades') : '')
+        + ' · ' + cur
+        + ' · balance and margin are the whole paper account'
+        + ' · move and drawdown are this logic only';
     }
   }
 }
@@ -2388,7 +2420,7 @@ function rememberIbkrBook(d, kind) {
   return d;
 }
 async function fetchIbkrBook() {
-  const r = await fetch(ibkrTradesUrl('paper'), { cache: 'no-store' });
+  const r = await fetch(ibkrTradesUrl('paper', ''), { cache: 'no-store' });
   const d = await r.json();
   if (!d.ok) throw new Error(d.error || 'bad response');
   return rememberIbkrBook(d, 'paper');
@@ -2820,10 +2852,9 @@ async function tickIbkrMtm(kind){
   if (!root) { renderIbkr(true, kind); return; }
   _ibkrMtmBusy = true;
   try {
-    const r = await fetch(ibkrTradesUrl(kind), { cache: 'no-store' });
+    const r = await fetch(ibkrTradesUrl(kind, undefined, 'mtm'), { cache: 'no-store' });
     const d = await r.json();
     if (!d.ok) throw new Error(d.error || 'bad response');
-    rememberIbkrBook(d, kind);
     if (ibkrOpenKeySet(d) !== ibkrDomOpenKeySet(kind)) {
       _ibkrMtmBusy = false;
       await renderIbkr(true, kind);
@@ -2950,9 +2981,10 @@ async function renderIbkr(force, kind){
     setIbkrMtmStamp('MTM live · auto every 5s', kind);
     if (!d.trades.length) {
       el.innerHTML = kind === 'live'
-        ? '<div class="emp"><div class="emp-a">α</div><p>Live book is empty.<br>No live orders will be placed until you give a go-ahead.<br>Paper fills stay on the IBKR tab.</p></div>'
-        : '<div class="emp"><div class="emp-a">α</div><p>No IBKR executions reported yet.<br>'
-          + 'Fills appear here once the local paper bridge is running next to IB Gateway.</p></div>';
+        ? '<div class="emp"><div class="emp-a">α</div><p>Live book is empty.<br>No live orders will be placed until you give a go-ahead.<br>Paper fills stay on the IBKR tabs.</p></div>'
+        : '<div class="emp"><div class="emp-a">α</div><p>No '
+          + (_ibkrEra === 'old' ? 'old-logic' : 'revised-logic')
+          + ' fills in this book.</p></div>';
       return;
     }
     const fp = ibkrFp;
@@ -3242,7 +3274,7 @@ async function renderIbkr(force, kind){
           +(t.futExpired?'exp ':'')+t.futLabel+(t.localSymbol?' · '+t.localSymbol:'')+'</span>'
         : '';
       return '<tr data-ibkr-key="'+t.key+'" data-ibkr-open="'+(t.openQty>0?'1':'0')+'"'+(err?' style="background:rgba(245,200,66,0.07)"':'')+'>'
-        + td('left') + '<span class="ibkr-tk">'+t.ticker+'</span>'+futNote+' <span class="ibkr-sub">'+hzTag(t.hz)+(err?' · ERR':'')+'</span></td>'
+        + td('left') + '<span class="ibkr-tk">'+t.ticker+'</span>'+futNote+' <span class="ibkr-sub">'+hzTag(t.hz)+(t.setupId?(' · '+t.setupId):' · old engine')+(err?' · ERR':'')+'</span></td>'
         + td('left',dirC) + t.side.toUpperCase()+'</td>'
         + td('right','var(--m2)') + String(t.entryTime).slice(0,10)
           + ((t.key||'').split('|')[2] ? ' <span class="ibkr-sub" title="Recommendation day">'

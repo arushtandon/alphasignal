@@ -144,6 +144,9 @@ const {
 const { dedupeIbkrFillsByExecId } = require('./lib/ibkr/fill-dedupe');
 const { voidOverExitQtyTrims, isQtyTrimFill } = require('./lib/ibkr/void-over-exit-trims');
 const { aggregateTrades, calculateTradePnl } = require('./lib/ibkr/aggregate-trades');
+const { logicEraForSetup } = require('./lib/ibkr/logic-era');
+const { slimTradesPayload, historyActions } = require('./lib/ibkr/trades-view');
+const zlib = require('zlib');
 const { overlayPublishedBoardOnAnalyzeRow } = require('./lib/analysis/overlay-published-board');
 const { isMarketLikeExit } = require('./lib/ibkr/tp1-policy');
 const { tslAfterTp1, ratchetTslFromDailyBar } = require('./lib/ibkr/tsl-policy');
@@ -219,6 +222,30 @@ process.on('uncaughtException', (err) => {
 });
 
 app.use(express.json({ limit: '10mb' }));
+
+// Browsers and the bridge ask for gzip. Uncompressed JSON was the bandwidth bill:
+// the IBKR tab re-downloaded the whole book every 5s, and the bridge re-downloaded
+// the full history on every sweep.
+app.use((req, res, next) => {
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (!/\bgzip\b/.test(accept)) return next();
+  const orig = res.json.bind(res);
+  res.json = (body) => {
+    let raw;
+    try { raw = Buffer.from(JSON.stringify(body)); }
+    catch (_) { return orig(body); }
+    if (raw.length < 2048) return orig(body);
+    zlib.gzip(raw, (err, gz) => {
+      if (err || res.headersSent) return orig(body);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', gz.length);
+      res.end(gz);
+    });
+  };
+  next();
+});
 
 // ── Human sessions + bridge machine authentication ────────────────────────
 // Passwords are never stored. These are salted scrypt hashes for exactly three
@@ -7303,6 +7330,22 @@ function historyTradeEntryDay(trade) {
   return Number.isFinite(ms) ? singaporeToDateString(ms) : singaporeToDateString();
 }
 
+/** Setup id published on the history row for this IBKR key, if any. */
+function historySetupIdForIbkrKey(key) {
+  const parts = String(key || '').split('|');
+  const ticker = normalizeHistoryTicker(parts[0] || '');
+  const hz = parts[1] || 'short';
+  const day = parts[2] || '';
+  if (!ticker || !day) return '';
+  for (const h of tradeHistory || []) {
+    if (!h || normalizeHistoryTicker(h.ticker) !== ticker) continue;
+    if (String(h.hz || 'short') !== String(hz)) continue;
+    if (historyTradeEntryDay(h) !== day) continue;
+    if (h.setupId) return String(h.setupId);
+  }
+  return '';
+}
+
 /** Open IBKR model qty for a History row (excludes Error / |cursor-err). */
 function ibkrModelOpenQtyForHistory(h, hz) {
   try {
@@ -10111,6 +10154,7 @@ app.get('/api/history', (req, res) => {
     }
   }
   if (migrated) saveHistoryFile(tradeHistory);
+  if (String(req.query.view || '') === 'actions') return res.json(historyActions(tradeHistory));
   res.json(tradeHistory);
 });
 
@@ -17728,6 +17772,7 @@ app.post('/api/ibkr/report', (req, res) => {
       errorTrade: isForceIbkrErrorTicker(r.ticker)
         || (r.errorTrade === true && !hasOpenEmittedEntryForKey(r.key)),
       userReentry: r.userReentry === true || undefined,
+      setupId: r.setupId ? String(r.setupId).replace(/^SETUP_BOOK:/, '') : undefined,
       synthetic: r.synthetic === true || undefined,
       recon: r.recon ? String(r.recon) : undefined,
       markSrc: r.markSrc ? String(r.markSrc) : undefined,
@@ -19975,6 +20020,8 @@ app.get('/api/ibkr/trades', async (req, res) => {
         const rec = recByKey.get(e.key) || {};
         if (e.type === 'entry') {
           rec.entry = e.entry; rec.tp1 = e.tp1; rec.tp2 = e.tp2; rec.sl = e.sl; rec.name = e.name;
+          if (e.setupId) rec.setupId = String(e.setupId).replace(/^SETUP_BOOK:/, '');
+          else if (e.setupTag) rec.setupId = String(e.setupTag).replace(/^SETUP_BOOK:/, '');
         }
         if (e.type === 'exit') {
           rec.exitReason = e.exitReason || e.status || null;
@@ -20103,6 +20150,13 @@ app.get('/api/ibkr/trades', async (req, res) => {
       const modelReason = (rec.exitReason || rec.exitStatus) || null;
       t.exitType = ibkrExitQualityType(
         t.status, modelReason, hasTp1, hasStop, hasFlat, t.errorTrade
+      );
+      const fromFill = t.setupId || (t.fills || []).map(f => f && f.setupId).find(Boolean);
+      const fromRec = rec && rec.setupId;
+      t.setupId = fromFill || fromRec || historySetupIdForIbkrKey(t.key) || null;
+      t.logicEra = logicEraForSetup(
+        t.setupId,
+        (id) => EVIDENCE_SETUPS[id] && EVIDENCE_SETUPS[id].kind
       );
     }
 
@@ -20233,7 +20287,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
       trades.push(...pruned.trades);
     }
 
-    const accounting = await calculateTradePnl(trades, {
+    const pnlContext = {
       usdPerCcy: ibkrUsdPerCcy,
       fillTax,
       bookedExitPnlUsd,
@@ -20246,10 +20300,11 @@ app.get('/api/ibkr/trades', async (req, res) => {
       markMap,
       accumulateLotDaily,
       toDailyArray
-    });
+    };
+    const accounting = await calculateTradePnl(trades, pnlContext);
     trades = accounting.trades;
-    const { dailyArr, dailyErrorArr } = accounting;
-    const {
+    let { dailyArr, dailyErrorArr } = accounting;
+    let {
       totRealUsd, totRealGrossUsd, totCommissionUsd, totOpenCommissionUsd,
       totUnrealUsd, wins, losses, openCount, closedCount, totStampDutyUsd,
       totOpenStampDutyUsd, errRealUsd, errUnrealUsd, errOpen, errClosed,
@@ -20266,7 +20321,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
       : null;
     const netPnlUsd = totRealUsd + totUnrealUsd - totOpenCommissionUsd;
     const markBias = expiredFuturesMarkBiasFromLedger();
-    const performance = computeAccountPerformance({
+    let performance = computeAccountPerformance({
       bookStart: IBKR_BOOK_START,
       today: singaporeDateKey(),
       asOf: singaporeDateKey(),
@@ -20310,7 +20365,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
       );
     } catch (e) { console.warn('accrued alloc failed:', e.message); }
     // Expense ledger: commissions + accrued/interest + dividends (IB charge events).
-    const expenses = [];
+    let expenses = [];
     let commissionExpenseUsd = 0;
     let errorCommissionExpenseUsd = 0;
     const chargeLedger = filterRowsForAccount(readIbkrChargeRows(), selectedAccount);
@@ -20373,7 +20428,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
     }
     let stampDutyGbpTotal = 0;
     let stampDutyUsdTotal = 0;
-    const stampDutyRows = [];
+    let stampDutyRows = [];
     for (const r of rows) {
       const tax = fillTax(r);
       if (!tax || !(tax.amount > 0)) continue;
@@ -20536,7 +20591,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
         time: accountSnap.at || null
       });
     }
-    const expenseTotalUsd = commissionExpenseUsd + accruedUsd + stampDutyUsdTotal;
+    let expenseTotalUsd = commissionExpenseUsd + accruedUsd + stampDutyUsdTotal;
     expenses.sort((a, b) => String(b.time || '').localeCompare(String(a.time || '')));
     const initMargin = accountSnap
       ? (accountSnap.fullInitMarginReq != null ? Number(accountSnap.fullInitMarginReq)
@@ -20598,9 +20653,53 @@ app.get('/api/ibkr/trades', async (req, res) => {
         openCount
       }, account);
     } catch (_) {}
-    res.json({
+    const eraCounts = { old: 0, new: 0 };
+    for (const t of trades) eraCounts[t.logicEra === 'new' ? 'new' : 'old'] += 1;
+    const eraQuery = String(req.query.era || '').toLowerCase();
+    const eraFilter = eraQuery === 'old' || eraQuery === 'new' ? eraQuery : '';
+    if (eraFilter) {
+      const subset = trades.filter(t => (t.logicEra || 'old') === eraFilter);
+      const again = await calculateTradePnl(subset, pnlContext);
+      trades = again.trades;
+      dailyArr = again.dailyArr;
+      dailyErrorArr = again.dailyErrorArr;
+      ({
+        totRealUsd, totRealGrossUsd, totCommissionUsd, totOpenCommissionUsd,
+        totUnrealUsd, wins, losses, openCount, closedCount, totStampDutyUsd,
+        totOpenStampDutyUsd, errRealUsd, errUnrealUsd, errOpen, errClosed,
+        errCommissionUsd, errOpenCommissionUsd
+      } = again.totals);
+      const eraTickers = new Set(trades.map(t => String(t.ticker || '').toUpperCase()));
+      const inEra = (row) => row && row.ticker && eraTickers.has(String(row.ticker).toUpperCase());
+      expenses = expenses.filter(inEra);
+      stampDutyRows = stampDutyRows.filter(inEra);
+      commissionExpenseUsd = totCommissionUsd + errCommissionUsd;
+      stampDutyUsdTotal = totStampDutyUsd;
+      accruedUsd = 0;
+      dividendUsd = 0;
+      expenseTotalUsd = commissionExpenseUsd + stampDutyUsdTotal;
+      const employed = trades.filter(t => !t.errorTrade)
+        .reduce((sum, t) => sum + (Number(t.notionalUsd) || 0), 0);
+      const eraNet = totRealUsd + totUnrealUsd - totOpenCommissionUsd;
+      performance = computeAccountPerformance({
+        bookStart: IBKR_BOOK_START,
+        today: singaporeDateKey(),
+        asOf: singaporeDateKey(),
+        netPnlUsd: eraNet,
+        ibkrEquity: employed > 0 ? +(employed + eraNet).toFixed(2) : null,
+        daily: dailyArr,
+        eod: [],
+        riskOff: !!riskState.riskOff,
+        liquidityRiskOff: !!riskState.liquidityRiskOff,
+        blocked: !!(riskState && riskState._ready && isNewEntryRiskBlocked()),
+        pausePct: LIQ_PAUSE_PCT
+      });
+    }
+    const tradesBody = {
       ok: true,
       book: bookKind,
+      era: eraFilter || 'all',
+      eraCounts,
       accountId: selectedAccount,
       accounts,
       liveReady: accounts.some((id) => isLiveAccountId(id)),
@@ -20673,7 +20772,8 @@ app.get('/api/ibkr/trades', async (req, res) => {
         correctivePendingRows: (reconReport.correctivePendingRows || []).slice(0, 20),
         adjustedRows: (reconReport.adjustedRows || []).slice(0, 20)
       } : null
-    });
+    };
+    res.json(slimTradesPayload(tradesBody, req.query.view));
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
