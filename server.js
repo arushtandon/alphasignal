@@ -145,7 +145,8 @@ const { dedupeIbkrFillsByExecId } = require('./lib/ibkr/fill-dedupe');
 const { voidOverExitQtyTrims, isQtyTrimFill } = require('./lib/ibkr/void-over-exit-trims');
 const { aggregateTrades, calculateTradePnl } = require('./lib/ibkr/aggregate-trades');
 const { logicEraForSetup } = require('./lib/ibkr/logic-era');
-const { slimTradesPayload, historyActions } = require('./lib/ibkr/trades-view');
+const { slimTradesPayload, historyActions, recoveryView } = require('./lib/ibkr/trades-view');
+const { snapshotIsFresh, quantityIssue, partitionLedger, workingOrderIssues } = require('./lib/ibkr/reconcile-ledger');
 const zlib = require('zlib');
 const { overlayPublishedBoardOnAnalyzeRow } = require('./lib/analysis/overlay-published-board');
 const { isMarketLikeExit } = require('./lib/ibkr/tp1-policy');
@@ -17712,10 +17713,7 @@ app.post('/api/ibkr/report', (req, res) => {
       if (!(Number(r.commission) >= 0) && !(Number(r.commission) < 0)) { skipped++; continue; }
       commissionPatches.push({
         execId: String(r.execId),
-        ticker: r.ticker ? String(r.ticker) : null,
-        key: r.key ? String(r.key) : null,
-        qty: Number(r.qty) > 0 ? Number(r.qty) : null,
-        role: r.role ? String(r.role) : 'entry',
+        account: resolveAccountId(r.account || req.body.account, PAPER_ACCOUNT),
         commission: Number(r.commission),
         commissionCcy: String(r.commissionCcy || r.currency || 'USD'),
         ibRealizedPnl: r.ibRealizedPnl != null ? Number(r.ibRealizedPnl) : null,
@@ -17752,6 +17750,9 @@ app.post('/api/ibkr/report', (req, res) => {
       qty: Number(r.qty), price: Number(r.price),
       currency: String(r.currency || 'USD'), ccyScale: Number(r.ccyScale) || 1,
       orderId: r.orderId ?? null,
+      clientId: r.clientId ?? null,
+      conId: r.conId ?? null,
+      permId: r.permId ?? null,
       decisionId: r.decisionId ? String(r.decisionId) : null,
       rulesVersion: r.rulesVersion ? String(r.rulesVersion) : null,
       modelEntry: Number(r.modelEntry) || null,
@@ -17811,59 +17812,40 @@ app.post('/api/ibkr/report', (req, res) => {
         }
         for (const p of commissionPatches) {
           const want = String(p.execId || '').toLowerCase();
-          const hits = [];
-          const seen = new Set();
-          const addHit = (row) => {
-            const id = String(row.execId || '') + '@' + String(row.key || '');
-            if (seen.has(id)) return;
-            seen.add(id);
-            hits.push(row);
-          };
-          for (const row of rows) {
-            if (String(row.execId || '').toLowerCase() === want) { addHit(row); continue; }
-            if (Number(row.commission) > 0 || !fillNeedsEstimatedCommission(row)) continue;
-            if (p.key && String(row.key) === p.key && row.role === (p.role || 'entry')) {
-              addHit(row);
-              continue;
-            }
-            const sameTick = p.ticker
-              && String(row.ticker || '').toUpperCase() === String(p.ticker).toUpperCase();
-            const sameQty = !(p.qty > 0) || Number(row.qty) === p.qty;
-            if (sameTick && sameQty && row.role === (p.role || 'entry')) addHit(row);
-          }
-          if (!hits.length) {
-            _pendingIbkrCommissions.set(want, p);
+          const ref = p.account + ':' + want;
+          const row = rows.find(r => fillAccountOf(r) === p.account && String(r.execId || '').toLowerCase() === want);
+          if (!row) {
+            _pendingIbkrCommissions.set(ref, p);
             skipped++;
             continue;
           }
-          const exact = hits.filter(row => String(row.execId || '').toLowerCase() === want);
-          const applyTo = exact.length ? exact.slice(0, 1) : hits.slice(0, 1);
-          for (const row of applyTo) {
+          if (!p.estimated || row.commission == null) {
             row.commission = p.commission;
             row.commissionCcy = p.commissionCcy;
             if (p.ibRealizedPnl != null) row.ibRealizedPnl = p.ibRealizedPnl;
             if (p.estimated) row.commissionSrc = 'ibkr-pro-schedule';
+            else delete row.commissionSrc;
             commissionsPatched++;
-            patchedExecIds.push(String(row.execId));
           }
-          _pendingIbkrCommissions.delete(want);
+          patchedExecIds.push(p.execId);
+          _pendingIbkrCommissions.delete(ref);
         }
         for (const row of rows) {
-          const pending = _pendingIbkrCommissions.get(String(row.execId || '').toLowerCase());
+          const ref = fillAccountOf(row) + ':' + String(row.execId || '').toLowerCase();
+          const pending = _pendingIbkrCommissions.get(ref);
           if (!pending || row.commission != null) continue;
           row.commission = pending.commission;
           row.commissionCcy = pending.commissionCcy;
           if (pending.ibRealizedPnl != null) row.ibRealizedPnl = pending.ibRealizedPnl;
-          _pendingIbkrCommissions.delete(String(row.execId || '').toLowerCase());
+          _pendingIbkrCommissions.delete(ref);
           commissionsPatched++;
           patchedExecIds.push(String(row.execId));
         }
         return rows;
       });
     } catch (e) {
-      skipped += toAdd.length + commissionPatches.length;
-      stored = 0;
-      commissionsPatched = 0;
+      console.error('IBKR report write failed:', e.message);
+      return res.status(500).json({ ok: false, error: 'Fill ledger write failed; retry reports' });
     }
   }
   if (stored || commissionsPatched) {
@@ -18668,7 +18650,7 @@ function saveIbkrReconReport(r, acct) {
     durableStore.saveSnapshot('ibkr-reconciliation', payload, 1);
   } catch (_) {}
 }
-bootRepair('boot quarantine excess-vs-ib failed:', quarantineExcessModelEntriesVsIb);
+// Do not re-key executions based on an earlier session's position snapshot.
 function backfillMissingIbkrCommissions() {
   let n = 0;
   mutateFillLedger('backfill_missing_commissions', (rows) => {
@@ -18726,7 +18708,6 @@ function restoreStampInflatedAvgFills() {
   return n;
 }
 bootRepair('boot stamp-restore failed:', restoreStampInflatedAvgFills);
-bootRepair('boot restore open-model fills failed:', restoreOpenModelFillsFromCursorErr);
 bootRepair('boot futures-roll repair failed:', repairFuturesRollLedger);
 bootRepair('boot AFL stop-loss book failed:', () => {
   if (process.env.AUTH_TEST_BYPASS !== '1') bookAflStopLossFromIbPrint();
@@ -18806,71 +18787,24 @@ function aggregateIbkrOpenFromFills(rows, opts) {
   return opens;
 }
 
-/** Mark for site-open / IB-flat closes — Yahoo v7 often blocked from Render. */
-async function resolveGhostFlatMark(ticker) {
-  const syms = [...new Set([String(ticker || '').toUpperCase(), ...ibkrYahooAliases(ticker)])].filter(Boolean);
-  try {
-    const qmap = await fetchQuotesV7Bulk(syms);
-    for (const s of syms) {
-      const q = qmap[s];
-      const px = Number(q && (q.price || q.regularMarketPrice || q.regularMarketPreviousClose));
-      if (px > 0) return { price: px, src: 'yahoo-v7' };
-    }
-  } catch (_) { /* next */ }
-  for (const s of syms) {
-    try {
-      const f = await fetchFmpQuotePrice(s);
-      if (f && f.price > 0) return { price: f.price, src: 'fmp' };
-    } catch (_) { /* next */ }
-  }
-  for (const s of syms) {
-    try {
-      const chartUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(s)}?interval=1d&range=5d`;
-      const r = await fetch(chartUrl, {
-        headers: typeof YF_HEADERS !== 'undefined' ? YF_HEADERS : { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(8000)
-      });
-      if (!r.ok) continue;
-      const d = await r.json().catch(() => null);
-      const meta = d && d.chart && d.chart.result && d.chart.result[0] && d.chart.result[0].meta;
-      const px = Number(meta && (meta.regularMarketPrice || meta.chartPreviousClose || meta.previousClose));
-      if (px > 0) return { price: px, src: 'yahoo-chart' };
-      const closes = (d && d.chart && d.chart.result && d.chart.result[0]
-        && d.chart.result[0].indicators && d.chart.result[0].indicators.quote
-        && d.chart.result[0].indicators.quote[0] && d.chart.result[0].indicators.quote[0].close) || [];
-      for (let i = closes.length - 1; i >= 0; i--) {
-        if (Number(closes[i]) > 0) return { price: Number(closes[i]), src: 'yahoo-chart-close' };
-      }
-    } catch (_) { /* next */ }
-  }
-  return null;
-}
-
 /**
  * POST /api/ibkr/recon
  * Body: { positions: [{ ticker, qty, avgCost, currency?, conId?, multiplier?, secType? }], marks?: {TICKER: price},
  *         accountSnapshot?: { startingBalance, availableFunds, netLiquidation, ... } }
- * Aligns AlphaSignal fill ledger to IB paper open qty + averageCost for tracked names.
+ * Record exposure separately from the execution tape. No inferred trades.
  */
 app.post('/api/ibkr/recon', express.json({ limit: '256kb' }), async (req, res) => {
   if (!ibkrEventsAuthorized(req)) return res.status(401).json({ error: 'unauthorized' });
   if (machineAuthorized(req)) noteBridgeContact('recon');
   try {
-    try { quarantineErrorFillsOffModelKeys(); } catch (_) {}
-    try { restoreUserReentryGhostLots(); } catch (_) {}
-    try { repairOverExitQtyTrims(); } catch (_) {}
-    // Refresh dedupe set from disk (purge/other instance may have changed file).
-    try {
-      _ibkrExecIds.clear();
-      for (const r of readIbkrFillRows()) {
-        if (r && r.execId) _ibkrExecIds.add(String(r.execId));
-      }
-    } catch (_) {}
     const reconAccount = postedAccountFromBody(req.body, PAPER_ACCOUNT);
     const liveStopsIn = Array.isArray(req.body && req.body.liveStops) ? req.body.liveStops : [];
     const liveBracketsIn = Array.isArray(req.body && req.body.liveBrackets) ? req.body.liveBrackets : [];
-    const positions = Array.isArray(req.body && req.body.positions) ? req.body.positions : [];
-    const marksIn = (req.body && req.body.marks && typeof req.body.marks === 'object') ? req.body.marks : {};
+    const positions = req.body?.positions;
+    if (!Array.isArray(positions) || positions.some(p => !p?.ticker || !Number.isFinite(Number(p.qty)))
+      || (!positions.length && req.body.positionsComplete !== true)) {
+      return res.status(400).json({ ok: false, error: 'Incomplete IB position snapshot' });
+    }
     // Persist TWS account window numbers for the IBKR tab (starting / available).
     try {
       const snap = req.body && req.body.accountSnapshot;
@@ -18937,134 +18871,20 @@ app.post('/api/ibkr/recon', express.json({ limit: '256kb' }), async (req, res) =
       }
     }
 
-    if (!isLiveAccountId(reconAccount)) {
-      try { restoreOpenModelFillsFromCursorErr(positions); } catch (_) {}
-      try { repairFuturesRollLedger(); } catch (_) {}
-      try { bookAflStopLossFromIbPrint(); } catch (_) {}
-      try { bookRestoredFuturesPostRollExits(); } catch (_) {}
-      try { quarantineExcessModelEntriesVsIb(positions); } catch (_) {}
-    }
-    try {
-      _ibkrExecIds.clear();
-      for (const r of readIbkrFillRows()) {
-        if (r && r.execId) _ibkrExecIds.add(String(r.execId));
-      }
-    } catch (_) {}
-
-    // SINGLE reconcile writer: drop stale phantoms here (never on GET /trades).
-    {
-      const beforePurge = readIbkrFillRows();
-      const afterPurge = beforePurge.filter(r =>
-        fillAccountOf(r) !== reconAccount || !isPhantomIbkrKey(r.key, r.time, r));
-      if (afterPurge.length !== beforePurge.length) {
-        mutateFillLedger('recon_phantom_purge', () => afterPurge);
-      }
-    }
-
-    // Void invented $0 ghost-flats (e.g. AIR.PA/AIR.DE closed at exact entry).
-    {
-      const beforeVoid = readIbkrFillRows();
-      const dropIds = new Set(
-        beforeVoid
-          .filter(r => fillAccountOf(r) === reconAccount && isZeroEdgeGhostFlatFill(r, beforeVoid))
-          .map(ibkrFillRowId)
-      );
-      if (dropIds.size) {
-        mutateFillLedger(
-          'void_zero_ghost_flat',
-          (rows) => rows.filter(r => !dropIds.has(ibkrFillRowId(r))),
-          { mayDropProtected: (r) => dropIds.has(ibkrFillRowId(r)) }
-        );
-        console.log('IBKR recon: voided', dropIds.size, 'zero-edge ghost-flat fill(s)');
-      }
-    }
-    if (!isLiveAccountId(reconAccount)) {
-      try { repairErroneousGhostFlats(); } catch (_) {}
-      try { stampGhostFlatFillsAsErrorTrade(); } catch (_) {}
-    }
-    try { restoreStampInflatedAvgFills(); } catch (_) {}
-
-    const rows = filterRowsForAccount(readIbkrFillRows(), reconAccount);
+    const rows = dedupeIbkrFillsByExecId(filterRowsForAccount(readIbkrFillRows(), reconAccount))
+      .filter(r => !isPhantomIbkrKey(r.key, r.time, r));
     const opens = aggregateIbkrOpenFromFills(rows, { forRecon: true });
     const errorOpens = aggregateIbkrOpenFromFills(rows)
       .filter(o => o && Number(o.openQty) > 0 && isIbkrOverlayErrorLot(o));
-    const pending = loadIbkrReconPending(reconAccount);
     const matched = [];
-    const adjusted = [];
-    const issues = [];
+    const issues = workingOrderIssues(positions, req.body.workingOrders);
     const untrackedIb = [];
     const correctivePending = [];
-    const newFills = [];
-    const avgCorrections = new Map(); // key -> avgEntry
-    const touchedPending = new Set();
-    const dualListHandled = new Set(); // yahoo tickers already closed via alias group
-
     const asByTicker = new Map();
     for (const o of opens) {
       if (!asByTicker.has(o.ticker)) asByTicker.set(o.ticker, []);
       asByTicker.get(o.ticker).push(o);
-      const mk = Number(marksIn[o.ticker] || marksIn[o.rawTicker]);
-      if (mk > 0) {
-        o.mark = ibkrAvgToFillUnit(mk, o.ccyScale, o.avgEntry, {
-          ticker: o.rawTicker || o.ticker
-        }) || mk;
-        o.markSrc = o.markSrc || 'ib-bridge';
-      }
-      // Dual-list marks: AIR.PA can use AIR.DE mark and vice versa
-      if (!(o.mark > 0)) {
-        for (const a of ibkrYahooAliases(o.ticker)) {
-          const am = Number(marksIn[a]);
-          if (am > 0) {
-            o.mark = ibkrAvgToFillUnit(am, o.ccyScale, o.avgEntry, {
-              ticker: o.rawTicker || o.ticker
-            }) || am;
-            o.markSrc = 'ib-bridge-alias';
-            break;
-          }
-        }
-      }
     }
-
-    // When IB is flat, the bridge portfolio has no mark for that name — so site
-    // ghosts (FANG/VTR/AIR) stayed open forever. Pull Yahoo for those tickers
-    // and close the ledger at a real market price (never invent exit = entry).
-    {
-      const needQuote = new Set();
-      for (const [y, group] of asByTicker) {
-        const ib = resolveIbPosForYahoo(y, ibByY, ibByConId);
-        const ibAbs = Math.abs(ib ? Number(ib.qty) || 0 : 0);
-        if (ibAbs !== 0) continue;
-        for (const o of group) {
-          if (!(o.openQty > 0)) continue;
-          if (!(o.mark > 0)) needQuote.add(o.rawTicker || o.ticker || y);
-        }
-      }
-      if (needQuote.size) {
-        const got = [];
-        for (const t of needQuote) {
-          try {
-            const m = await resolveGhostFlatMark(t);
-            if (!(m && m.price > 0)) continue;
-            for (const o of opens) {
-              if (o.mark > 0) continue;
-              const aliases = ibkrYahooAliases(o.ticker || o.rawTicker);
-              const normalizedT = normalizeIbkrYahooTicker(t);
-              if (!aliases.has(normalizedT)
-                && normalizeIbkrYahooTicker(o.ticker) !== normalizedT
-                && normalizeIbkrYahooTicker(o.rawTicker) !== normalizedT) continue;
-              o.mark = m.price;
-              o.markSrc = m.src || 'ghost-mark';
-            }
-            got.push(t + '@' + m.price + '(' + m.src + ')');
-          } catch (e) {
-            console.warn('IBKR recon ghost mark failed', t, e.message || e);
-          }
-        }
-        if (got.length) console.log('IBKR recon: marks for IB-flat site opens:', got.join(', '));
-        else console.warn('IBKR recon: no marks for IB-flat opens:', [...needQuote].join(','));
-      }
-    }
-
     // Prefer conId→listing that already has an AS open lot (canonical dual-list).
     for (const [cid, y0] of [...ibByConId.entries()]) {
       const aliases = ibkrYahooAliases(y0);
@@ -19093,6 +18913,7 @@ app.post('/api/ibkr/recon', express.json({ limit: '256kb' }), async (req, res) =
       }
       // Open model entry (KHC after false stale-abandon) is fill-lag, not an orphan.
       if ([...aliases].some(a => isPositionAuthorizedByProvenance(a))) {
+        issues.push(quantityIssue(y, 0, ib.qty));
         if (cid > 0) seenUntrackedCon.add(cid);
         continue;
       }
@@ -19118,429 +18939,45 @@ app.post('/api/ibkr/recon', express.json({ limit: '256kb' }), async (req, res) =
       if (cid > 0) seenUntrackedCon.add(cid);
       untrackedIb.push({
         ticker: y, qty: ib.qty, avgCost: ib.avgCost, conId: cid || null,
-        note: 'IB-only orphan — not a model recommendation (bridge flattens MKT/OPG)',
+        note: 'IB-only position — review execution records',
         authorized: false
       });
     }
 
     for (const [y, group] of asByTicker) {
-      if (dualListHandled.has(y)) continue;
       const ib = resolveIbPosForYahoo(y, ibByY, ibByConId);
       const ibQty = ib ? Number(ib.qty) || 0 : 0;
-      const ibAbs = Math.abs(ibQty);
       // Net AlphaSignal open (buys positive, sells negative)
       let asSigned = 0;
       for (const o of group) asSigned += (o.side === 'sell' ? -1 : 1) * o.openQty;
-      const asAbs = Math.abs(asSigned);
-      const primary = group.slice().sort((a, b) => b.openQty - a.openQty)[0];
-      const ibSideOk = !ibQty || (asSigned === 0) || (Math.sign(ibQty) === Math.sign(asSigned));
-
-      if (!ibSideOk) {
-        const sideMsg = `Side mismatch: AlphaSignal net ${asSigned}, IB ${ibQty}`;
-        pending[y + '|side-mismatch'] = Date.now();
-        touchedPending.add(y + '|side-mismatch');
-        issues.push({
-          ticker: y, severity: 'error',
-          code: 'side-mismatch',
-          message: sideMsg,
-          detail: sideMsg
-        });
-        continue;
-      }
-
-      const wantKey = y + '|qty';
-      touchedPending.add(wantKey);
-      const avgKey = y + '|avg';
-
-      // Qty sync — IB paper snapshot is authoritative for open size.
-      // Apply immediately (bridge only posts after positionsReady).
-      if (ibAbs !== asAbs) {
-        delete pending[wantKey];
-        if (ibAbs === 0 && asAbs > 0) {
-          // DHL 25 Aug: oversell flipped IB short, cover went flat, recon then
-          // Error-flattened the long at the mark and quarantined the model lot.
-          // A side-mismatch that resolves to flat is a cover, not an orphan.
-          const aliasYs = [...ibkrYahooAliases(y)];
-          for (const a of aliasYs) dualListHandled.add(a);
-          const mergedOpens = [];
-          for (const a of aliasYs) {
-            for (const o of (asByTicker.get(a) || [])) {
-              if (isCursorErrIbkrKey(o.key)) continue;
-              mergedOpens.push(o);
-            }
-          }
-          const fillRowsNow = readIbkrFillRows();
-          // AFL: IB went flat while a qty-pad still held the site lot. Drop pads
-          // whenever they exist — do not require every historical entry to be a pad
-          // (that skipped AFL and left side-mismatch-then-flat as a sticky banner).
-          // Include |cursor-err pads so the Error table does not keep 82 open.
-          const padKeys = qtyPadKeysForTicker(fillRowsNow, y);
-          if (padKeys.length) {
-            const dropped = dropQtyPadFillsForKeys(padKeys);
-            if (dropped > 0) {
-              adjusted.push({
-                ticker: y, action: 'drop-qty-pad-ib-flat', qty: asAbs,
-                note: 'IB flat — dropped synthetic qty-pad (no genuine execs)'
-              });
-              console.log('IBKR recon: dropped', dropped, 'qty-pad fill(s) for IB-flat', y);
-              try { closeOpenEventsIfFillFlat(padKeys); } catch (_) {}
-              continue;
-            }
-          }
-          const mismatchAt = Number(pending[y + '|side-mismatch'] || 0);
-          if (mismatchAt > 0 && (Date.now() - mismatchAt) < 24 * 3600 * 1000) {
-            issues.push({
-              ticker: y, severity: 'error',
-              code: 'side-mismatch-then-flat',
-              message: 'IB flat after side mismatch — not Error-flattening the model lot',
-              detail: `Site open ${asAbs} after IB flipped against thesis then went flat. Book the real TP1/TSL; do not ghost-flatten.`
-            });
-            continue;
-          }
-          // Ghost open on site while IB is flat. Never invent an exit at avg
-          // entry ($0 "flatten") — that produced fake AIR.PA/AIR.DE closes.
-          // Dual-list: merge alias lots once (one IB book, not two $0 closes).
-          // Fresh entry grace: wait for listing lag / fill settle. After grace,
-          // IB flat is authoritative — close site opens (and emit exit) even if
-          // the model entry event is still open (SU.PA orphan-flatten 2026-08-12).
-          const GHOST_FLAT_GRACE_MS = 15 * 60 * 1000;
-          const recentEntry = mergedOpens.some(o => {
-            return fillRowsNow.some(r => {
-              if (!r || r.key !== o.key || r.role !== 'entry') return false;
-              if (isCursorErrIbkrKey(r.key)) return false;
-              const ts = Date.parse(r.time || 0);
-              return Number.isFinite(ts) && (Date.now() - ts) < GHOST_FLAT_GRACE_MS;
-            });
-          });
-          // Also grace on a freshly emitted model entry (re-arm before first fill).
-          let recentModelEntry = false;
-          if (!recentEntry && hasOpenEmittedEntryForTicker(y) && fs.existsSync(TRADE_EVENTS_FILE)) {
-            try {
-              const aliases = ibkrYahooAliases(y);
-              let lastEntryMs = 0;
-              for (const line of fs.readFileSync(TRADE_EVENTS_FILE, 'utf8').trim().split('\n').filter(Boolean)) {
-                let e; try { e = JSON.parse(line); } catch (_) { continue; }
-                if (!e || !e.key || e.type !== 'entry') continue;
-                const t = normalizeIbkrYahooTicker(e.key.split('|')[0]);
-                if (!aliases.has(t)) continue;
-                const ts = Date.parse(e.t || e.entryDate || 0);
-                if (Number.isFinite(ts) && ts > lastEntryMs) lastEntryMs = ts;
-              }
-              recentModelEntry = lastEntryMs > 0 && (Date.now() - lastEntryMs) < GHOST_FLAT_GRACE_MS;
-            } catch (_) {}
-          }
-          if (recentEntry || recentModelEntry) {
-            issues.push({
-              ticker: y, severity: 'pending',
-              detail: hasOpenEmittedEntryForTicker(y)
-                ? `Site open ${asAbs} but IB flat — fresh entry/fill grace; defer close`
-                : `Site open ${asAbs} but IB flat — entry fill <15m old; defer ghost-flatten`
-            });
-            continue;
-          }
-          if (hasGenuineCoveringExitForTicker(y, fillRowsNow)) {
-            // BZ Nov TP1 96.83 (2 Sep): roll rebuild used to drop that fill and
-            // leave the lot "open", then recon wrote ghost-flatten every cycle.
-            continue;
-          }
-          if (!shouldInventGhostFlattenForIbFlat({
-            modelStillOpen: hasOpenEmittedEntryForTicker(y),
-            hasGenuineCoveringExit: false
-          })) {
-            issues.push({
-              ticker: y, severity: 'pending',
-              detail: `Site open ${asAbs} but IB flat — live model lot; waiting for IB exec, not ghost-flattening`
-            });
-            continue;
-          }
-          let anyFlat = false;
-          let siteOpenSum = 0;
-          for (const o of mergedOpens) {
-            if (!(o.openQty > 0)) continue;
-            siteOpenSum += o.openQty;
-            const px = o.mark > 0 ? o.mark : 0;
-            if (!(px > 0)) {
-              issues.push({
-                ticker: o.rawTicker || o.ticker || y, severity: 'pending',
-                detail: `Site open ${o.openQty} but IB flat — no market quote yet; retry next recon`
-              });
-              continue;
-            }
-            // Yahoo/IB mark is a real price even if near entry — that is not the
-            // old bug (inventing exit === avgEntry with no quote).
-            const fillAt = new Date().toISOString();
-            const phase = ibkrSessionPhase(o.rawTicker || y, fillAt);
-            // Close on the same key (model or error). Tag as errorTrade when a
-            // live model entry was open — IB flat after grace means system/orphan
-            // close, not a model TP/SL exit.
-            const modelStillOpen = hasOpenEmittedEntryForTicker(o.rawTicker || y);
-            const errKey = isCursorErrIbkrKey(o.key) ? o.key : toCursorErrIbkrKey(o.key);
-            const execId = `recon-flat-${errKey}-q${o.openQty}`;
-            if (_ibkrExecIds.has(execId)) continue;
-            // C4: synthetic close economics land on |cursor-err, never model realised.
-            newFills.push({
-              execId, key: errKey, ticker: o.rawTicker || y, hz: o.hz || 'short',
-              side: o.side, role: 'flatten', qty: o.openQty, price: px,
-              currency: o.currency, ccyScale: o.ccyScale, orderId: null,
-              time: fillAt, session: phase, sessionLabel: ibkrSessionLabel(phase),
-              errorTrade: true,
-              synthetic: true,
-              recon: 'ghost-flat', markSrc: o.markSrc || 'unknown',
-              note: modelStillOpen
-                ? 'IB flat after grace — Error trade close (orphan/system; not model exit)'
-                : 'IB flat site-open close — Error trade'
-            });
-            // Pairing: exit model entry + move prior cycle fills off the live key.
-            if (modelStillOpen && o.key && !isCursorErrIbkrKey(o.key)) {
-              try {
-                emitTradeEvent('exit', {
-                  key: o.key,
-                  ticker: o.rawTicker || y,
-                  hz: o.hz || 'long',
-                  side: o.side === 'sell' ? 'sell' : 'buy',
-                  reason: 'ib-flat-after-grace',
-                  errorTrade: true
-                });
-              } catch (_) {}
-              try { quarantineKeyFillsToCursorErr(o.key, 'ib-flat-after-grace'); } catch (_) {}
-            }
-            adjusted.push({
-              ticker: o.rawTicker || y, key: errKey, action: 'ghost-flatten',
-              qty: o.openQty, price: px, markSrc: o.markSrc || 'unknown', errorTrade: true
-            });
-            anyFlat = true;
-          }
-          if (!anyFlat && siteOpenSum > 0) {
-            issues.push({
-              ticker: y, severity: 'pending',
-              detail: `Difference: site open ${siteOpenSum} on ${aliasYs.join('/')} but IB flat — waiting for market quote`
-            });
-          }
-        } else if (ibAbs > asAbs && primary) {
-          const delta = ibAbs - asAbs;
-          const avg = ibkrAvgToFillUnit(ib && ib.avgCost, primary.ccyScale, primary.avgEntry, {
-            ticker: primary.rawTicker || y, multiplier: ib && ib.multiplier
-          }) || primary.avgEntry;
-          const padPx = shouldSkipStampInflatedAvgCorrect(primary.avgEntry, avg, primary.ccyScale)
-            ? primary.avgEntry : avg;
-          if (!(avg > 0) || !(delta > 0)) continue;
-          const fillAt = ibkrRecDayIsoFromKey(primary.key) || new Date().toISOString();
-          const phase = ibkrSessionPhase(primary.rawTicker || y, fillAt);
-          const execId = `recon-entry-${primary.key}-pad${delta}`;
-          if (!_ibkrExecIds.has(execId)) {
-            newFills.push(applyEstimatedCommission({
-              execId, key: primary.key, ticker: primary.rawTicker || y, hz: primary.hz || 'short',
-              side: primary.side, role: 'entry', qty: delta, price: padPx,
-              currency: primary.currency, ccyScale: primary.ccyScale, orderId: null,
-              time: fillAt, session: phase, sessionLabel: ibkrSessionLabel(phase),
-              errorTrade: !!primary.errorTrade, synthetic: true, recon: 'qty-pad'
-            }));
-            adjusted.push({ ticker: y, key: primary.key, action: 'qty-pad', qty: delta, price: padPx });
-          }
-          if (!shouldSkipStampInflatedAvgCorrect(primary.avgEntry, avg, primary.ccyScale)
-            && !primary.restoreKept) {
-            avgCorrections.set(primary.key, avg);
-          }
-        } else if (ibAbs < asAbs && ibAbs > 0 && primary) {
-          const delta = asAbs - ibAbs;
-          const px = primary.mark > 0 ? primary.mark : 0;
-          if (!(delta > 0)) continue;
-          // Fill-lag guard: after TP1/stop the IB position drops before the
-          // exec hits the ledger. Inventing qty-trim then over-closes the lot
-          // (SHEL.L 13 Oct ×372; SU.PA 19 Oct ×14) so later real exits book $0
-          // and close-day costs look like a loss.
-          const aliases = ibkrYahooAliases(y);
-          const liveManaged = liveStopsIn.some(s => s && aliases.has(normalizeIbkrYahooTicker(s.ticker)))
-            || liveBracketsIn.some(b => b && (
-              aliases.has(normalizeIbkrYahooTicker(b.ticker))
-              || String(b.key || '') === String(primary.key)
-            ));
-          const fillRowsTrim = readIbkrFillRows();
-          const QTY_TRIM_EXIT_GRACE_MS = 15 * 60 * 1000;
-          const recentGenuineExit = fillRowsTrim.some(r => {
-            if (!r || r.role === 'entry' || !isGenuineIbExecFill(r)) return false;
-            if (String(r.key) !== String(primary.key)
-              && !aliases.has(normalizeIbkrYahooTicker(r.ticker || String(r.key || '').split('|')[0]))) {
-              return false;
-            }
-            const ts = Date.parse(r.time || 0);
-            return Number.isFinite(ts) && (Date.now() - ts) >= 0 && (Date.now() - ts) < QTY_TRIM_EXIT_GRACE_MS;
-          });
-          if (liveManaged || recentGenuineExit) {
-            issues.push({
-              ticker: y, severity: 'pending',
-              detail: liveManaged
-                ? `Qty drift AS=${asAbs} IB=${ibAbs} — live stop/bracket; defer qty-trim (fill lag)`
-                : `Qty drift AS=${asAbs} IB=${ibAbs} — recent genuine exit; defer qty-trim`
-            });
-            continue;
-          }
-          if (!(px > 0) || (primary.avgEntry > 0 && Math.abs(px - primary.avgEntry) / primary.avgEntry < 0.0005)) {
-            issues.push({
-              ticker: y, severity: 'pending',
-              detail: `Qty drift AS=${asAbs} IB=${ibAbs} — no real mark to trim (won't invent exit @ entry)`
-            });
-            continue;
-          }
-          const fillAt = new Date().toISOString();
-          const phase = ibkrSessionPhase(primary.rawTicker || y, fillAt);
-          const execId = `recon-trim-${primary.key}-q${delta}`;
-          if (!_ibkrExecIds.has(execId)) {
-            newFills.push({
-              execId, key: primary.key, ticker: primary.rawTicker || y, hz: primary.hz || 'short',
-              side: primary.side, role: 'flatten', qty: Math.min(delta, primary.openQty), price: px,
-              currency: primary.currency, ccyScale: primary.ccyScale, orderId: null,
-              time: fillAt, session: phase, sessionLabel: ibkrSessionLabel(phase),
-              errorTrade: !!primary.errorTrade, synthetic: true, recon: 'qty-trim'
-            });
-            adjusted.push({
-              ticker: y, key: primary.key, action: 'qty-trim',
-              qty: Math.min(delta, primary.openQty), price: px
-            });
-          }
-        } else {
-          issues.push({
-            ticker: y, severity: 'pending',
-            detail: `Qty drift AS=${asAbs} IB=${ibAbs} (unresolved)`
-          });
-        }
-      } else {
-        delete pending[wantKey];
-        // Qty matches — check avg
-        if (ib && Number(ib.avgCost) > 0 && primary) {
-          if (ibkrKeyHasFuturesRoll(primary.key)) {
-            matched.push({
-              ticker: y, openQty: asAbs, avgEntry: +primary.avgEntry.toFixed(6),
-              ibQty: ibQty
-            });
-          } else {
-          const avg = ibkrAvgToFillUnit(ib.avgCost, primary.ccyScale, primary.avgEntry, {
-            ticker: primary.rawTicker || y, multiplier: ib.multiplier
-          });
-          if (avg > 0) {
-            const tick = primary.ccyScale === 100 ? 0.1
-              : (avg >= 1000 ? 1 : avg >= 100 ? 0.05 : 0.01);
-            if (Math.abs(primary.avgEntry - avg) > tick) {
-              if (shouldSkipStampInflatedAvgCorrect(primary.avgEntry, avg, primary.ccyScale)
-                || primary.restoreKept) {
-                matched.push({
-                  ticker: y, openQty: asAbs, avgEntry: +primary.avgEntry.toFixed(6),
-                  ibQty: ibQty, ibAvg: avg, stampDutyKeptTape: true
-                });
-              } else {
-              // Only rewrite OPEN keys. A closed sibling (2914 short @ 6722)
-              // must not inherit the shared IB average from a later add.
-              let nOpen = 0;
-              for (const o of group) {
-                if (!(Number(o.openQty) > 0)) continue;
-                avgCorrections.set(o.key, avg);
-                nOpen++;
-              }
-              if (nOpen) {
-                adjusted.push({
-                  ticker: y, key: primary.key, action: 'avg-correct',
-                  from: +primary.avgEntry.toFixed(6), to: avg
-                });
-              } else {
-                matched.push({
-                  ticker: y, openQty: asAbs, avgEntry: +primary.avgEntry.toFixed(6),
-                  ibQty: ibQty, ibAvg: avg, closedKeptLotEntry: true
-                });
-              }
-              }
-            } else {
-              matched.push({
-                ticker: y, openQty: asAbs, avgEntry: +primary.avgEntry.toFixed(6),
-                ibQty: ibQty, ibAvg: avg
-              });
-            }
-          } else {
-            matched.push({ ticker: y, openQty: asAbs, ibQty });
-          }
-          }
-        } else if (asAbs === 0 && ibAbs === 0) {
-          /* nothing */
-        } else {
-          matched.push({ ticker: y, openQty: asAbs, ibQty });
-        }
-      }
+      const issue = quantityIssue(y, asSigned, ibQty);
+      if (issue) issues.push(issue);
+      else matched.push({ ticker: y, openQty: Math.abs(asSigned), ibQty });
     }
-
-    // Drop stale pending keys
-    for (const k of Object.keys(pending)) {
-      if (!touchedPending.has(k) && k.endsWith('|qty')) delete pending[k];
-      if (k.endsWith('|side-mismatch')
-        && (Date.now() - Number(pending[k] || 0)) > 24 * 3600 * 1000) {
-        delete pending[k];
-      }
-    }
-    saveIbkrReconPending(pending, reconAccount);
-
-    // Persist new fills + avg corrections through the single ledger writer.
-    let stored = 0;
-    let avgFixed = 0;
-    if (newFills.length || avgCorrections.size) {
-      for (const row of newFills) {
-        if (row && !row.account) row.account = reconAccount;
-      }
-      mutateFillLedger('recon_sync', (all) => {
-        let out = all.slice();
-        for (const row of newFills) {
-          if (!row || !row.execId) continue;
-          if (out.some(r => r.execId === row.execId && fillAccountOf(r) === fillAccountOf(row))) continue;
-          out.push(row);
-          stored++;
-        }
-        if (avgCorrections.size) {
-          out = out.map(r => {
-            if (!r || r.role !== 'entry') return r;
-            if (fillAccountOf(r) !== reconAccount) return r;
-            const avg = avgCorrections.get(r.key);
-            if (!(avg > 0)) return r;
-            const prev = Number(r.price);
-            if (!(prev > 0) || Math.abs(prev - avg) < 1e-9) return r;
-            avgFixed++;
-            return {
-              ...r, price: avg, priceCorrectedFrom: prev,
-              priceCorrectedAt: new Date().toISOString(), recon: 'avg-correct'
-            };
-          });
-        }
-        return out;
-      });
-      console.log('IBKR recon sync:', stored, 'fill(s),', avgFixed, 'avg fix(es)');
-    }
-    try { backfillMissingIbkrCommissions(); } catch (_) {}
-
-    // Fully matched = no outstanding errors, pending drifts, or IB-only lots.
-    // A successful avg-correct in this sweep already rewrote the ledger to IB —
-    // do not flash "Differences" for a fix that just landed (BZ 87442→87.44).
-    const outstandingAdj = adjusted.filter(a => a && !isBenignReconAdjustment(a.action));
-    const inSync = issues.filter(i => i.severity === 'error').length === 0
-      && issues.filter(i => i.severity === 'pending').length === 0
-      && outstandingAdj.length === 0
-      && untrackedIb.length === 0;
+    const inSync = issues.length === 0 && untrackedIb.length === 0;
     const report = {
       inSync,
       ok: inSync, // UI /trades reconcile.ok
       at: new Date().toISOString(),
       matched: matched.length,
-      adjusted: adjusted.length,
+      adjusted: 0,
       pendingIssues: issues.filter(i => i.severity === 'pending').length,
       errors: issues.filter(i => i.severity === 'error').length,
       untrackedIb: untrackedIb.length,
       correctivePending: correctivePending.length,
       matchedRows: matched,
-      adjustedRows: adjusted,
+      adjustedRows: [],
       issues,
       untrackedIbRows: untrackedIb,
       correctivePendingRows: correctivePending,
-      storedFills: stored,
-      avgFixed,
+      storedFills: 0,
+      avgFixed: 0,
+      positionsComplete: req.body.positionsComplete === true,
+      ordersChecked: Array.isArray(req.body.workingOrders),
       // Snapshot used by /api/ibkr/trades to overlay live IB qty/avg on the tab
       positions: [...ibByY.entries()].map(([ticker, v]) => ({
         ticker, qty: v.qty, avgCost: v.avgCost, currency: v.currency || null, conId: v.conId || null,
-        multiplier: v.multiplier || null, secType: v.secType || null
+        multiplier: v.multiplier || null, secType: v.secType || null, futExpired: !!v.futExpired
       })),
       // Live IB STP prices — History was stuck on original rec.sl (9988 126.5)
       // because paper tsl_update almost never arrives.
@@ -19568,8 +19005,6 @@ app.post('/api/ibkr/recon', express.json({ limit: '256kb' }), async (req, res) =
       try { pruneStaleOpenHistoryRows(); } catch (ePrune) {
         console.warn('History prune after recon:', ePrune.message);
       }
-      try { repairFuturesRollLedger(); } catch (_) {}
-      try { bookRestoredFuturesPostRollExits(); } catch (_) {}
     }
     res.json({
       ok: true,
@@ -19581,12 +19016,12 @@ app.post('/api/ibkr/recon', express.json({ limit: '256kb' }), async (req, res) =
       untrackedIb: report.untrackedIb,
       correctivePending: report.correctivePending,
       matchedRows: matched,
-      adjustedRows: adjusted,
+      adjustedRows: [],
       issues,
       untrackedIbRows: untrackedIb,
       correctivePendingRows: correctivePending,
-      storedFills: stored,
-      avgFixed,
+      storedFills: 0,
+      avgFixed: 0,
       at: report.at
     });
   } catch (e) {
@@ -19965,6 +19400,17 @@ app.get('/api/ibkr/trades', async (req, res) => {
       errExtra
     });
 
+    if (req.query.view === 'recovery') {
+      if (!ibkrEventsAuthorized(req)) return res.status(401).json({ error: 'unauthorized' });
+      return res.json(recoveryView(trades, selectedAccount));
+    }
+    const reconSnap = loadIbkrReconReport(selectedAccount);
+    const fresh = snapshotIsFresh(reconSnap);
+    if (fresh) {
+      const symbols = new Set(reconSnap.positions.flatMap(p => [...ibkrYahooAliases(p.ticker)]));
+      needMarks = needMarks.filter(sym => symbols.has(normalizeIbkrYahooTicker(sym)));
+    }
+    if (req.query.view === 'positions') needMarks = [];
     let markMap = {};
     if (needMarks.length) {
       const uniq = [...new Set(needMarks)];
@@ -20074,7 +19520,6 @@ app.get('/api/ibkr/trades', async (req, res) => {
     }
     // Overlay last IB paper snapshot so the tab matches account qty/avg even if
     // recon fill rows were delayed or purged. IB is source of truth for opens.
-    const reconSnap = loadIbkrReconReport(selectedAccount);
     const ibPosByY = new Map();
     const ibPosByConId = new Map();
     if (reconSnap && Array.isArray(reconSnap.positions)) {
@@ -20163,7 +19608,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
     // Overlay IB paper qty/avg — allocate ONE position across multiple keys for
     // the same ticker (2914 short+long used to each get openQty=IB abs → fake
     // unrealised on the already-flattened short lot).
-    if (!(reconSnap && reconSnap.at && (Date.now() - Date.parse(reconSnap.at)) > 15 * 60 * 1000)) {
+    if (fresh) {
       const byYSign = new Map(); // `${y}|${sign}` -> trades[]
       for (const t of trades) {
         const y = normalizeIbkrYahooTicker(t.ticker);
@@ -20180,21 +19625,18 @@ app.get('/api/ibkr/trades', async (req, res) => {
         const ibAbs = Math.abs(ibQty);
         // Missing from a populated snapshot is IB-flat (AFL 82 stayed "open"
         // because overlay used to `continue` when the name was absent).
-        if (missingIbPosMeansFlat(ibp, ibPosByY)) {
+        for (const t of group) t.ibQty = ibQty;
+        if (ibQty === 0 || Math.sign(ibQty) !== asSign) {
           for (const t of group) {
             if (!(t.openQty > 0)) continue;
             t.openQty = 0;
-            t.status = 'closed';
-            t.ibReconciled = 'ghost-closed';
-            if (t.errorTrade) t.exitType = 'error flatten';
-            else if (!t.exitType) t.exitType = 'flatten exit';
+            t.status = 'pending';
+            t.ibReconciled = ibQty ? 'side-mismatch' : 'missing-exit';
             t.unrealizedUsd = 0;
             t.mark = null;
           }
           continue;
         }
-        if (Math.sign(ibQty) !== asSign) continue;
-
         // Model opens claim IB shares before Error/|cursor-err| dups; then by
         // fill-open, then newest. Flat keys stay closed. When a model lot exists,
         // Error keys never claim IB (avoids 3000/3000 split + double unrealised).
@@ -20287,6 +19729,11 @@ app.get('/api/ibkr/trades', async (req, res) => {
       trades.push(...pruned.trades);
     }
 
+    if (req.query.view === 'positions') {
+      return res.json(slimTradesPayload({ trades, book: req.query.book }, 'positions'));
+    }
+    const { model, review } = partitionLedger(trades);
+    trades = model;
     const pnlContext = {
       usdPerCcy: ibkrUsdPerCcy,
       fillTax,
@@ -20311,15 +19758,19 @@ app.get('/api/ibkr/trades', async (req, res) => {
       errCommissionUsd, errOpenCommissionUsd
     } = accounting.totals;
 
-    const reconReport = loadIbkrReconReport(selectedAccount);
+    const reconReport = reconSnap;
     const accountSnapRaw = loadIbkrAccountSnapshot(selectedAccount);
     const accountSnap = finalizeIbkrAccountSnapshot({ ...(accountSnapRaw || {}) });
-    applyBookEquityExtremes(accountSnap, totRealUsd + totUnrealUsd - totOpenCommissionUsd);
-    try { saveIbkrAccountSnapshot(accountSnap, selectedAccount); } catch (_) {}
+    // Never turn a reduced, provisional model subset into an account record.
+    const completeBook = fresh && reconReport.ok && review.length === 0;
+    if (completeBook) {
+      applyBookEquityExtremes(accountSnap, totRealUsd + totUnrealUsd - totOpenCommissionUsd - totOpenStampDutyUsd);
+      try { saveIbkrAccountSnapshot(accountSnap, selectedAccount); } catch (_) {}
+    }
     const currentBalance = accountSnap
       ? Number(accountSnap.currentBalance != null ? accountSnap.currentBalance : accountSnap.netLiquidation)
       : null;
-    const netPnlUsd = totRealUsd + totUnrealUsd - totOpenCommissionUsd;
+    const netPnlUsd = totRealUsd + totUnrealUsd - totOpenCommissionUsd - totOpenStampDutyUsd;
     const markBias = expiredFuturesMarkBiasFromLedger();
     let performance = computeAccountPerformance({
       bookStart: IBKR_BOOK_START,
@@ -20342,7 +19793,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
       blocked: !!(riskState && riskState._ready && isNewEntryRiskBlocked()),
       pausePct: LIQ_PAUSE_PCT
     });
-    if (accountSnap && Number.isFinite(Number(performance.drawdownUsd))) {
+    if (completeBook && accountSnap && Number.isFinite(Number(performance.drawdownUsd))) {
       accountSnap.maxDrawdownUsd = Number(performance.drawdownUsd);
       accountSnap.maxDrawdownAt = new Date().toISOString();
       if (markBias.usd > 0) {
@@ -20359,7 +19810,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
       ? +((netLiqAvail / currentBalance) * 100).toFixed(2) : null;
     let accruedAlloc = { open: {}, realized: [], nature: 'none' };
     try {
-      accruedAlloc = updateIbkrAccruedAlloc(
+      if (completeBook) accruedAlloc = updateIbkrAccruedAlloc(
         trades.filter(t => !t.errorTrade),
         accountSnap && accountSnap.accruedCash
       );
@@ -20647,7 +20098,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
     } : null;
     const bookKind = String(req.query.book || '').toLowerCase() === 'live' ? 'live' : 'paper';
     try {
-      recordIbkrPnlSnapshot(bookKind, selectedAccount, trades, {
+      if (completeBook) recordIbkrPnlSnapshot(bookKind, selectedAccount, trades, {
         unrealizedUsd: +totUnrealUsd.toFixed(2),
         realizedUsd: +totRealUsd.toFixed(2),
         openCount
@@ -20680,7 +20131,7 @@ app.get('/api/ibkr/trades', async (req, res) => {
       expenseTotalUsd = commissionExpenseUsd + stampDutyUsdTotal;
       const employed = trades.filter(t => !t.errorTrade)
         .reduce((sum, t) => sum + (Number(t.notionalUsd) || 0), 0);
-      const eraNet = totRealUsd + totUnrealUsd - totOpenCommissionUsd;
+      const eraNet = totRealUsd + totUnrealUsd - totOpenCommissionUsd - totOpenStampDutyUsd;
       performance = computeAccountPerformance({
         bookStart: IBKR_BOOK_START,
         today: singaporeDateKey(),
@@ -20695,8 +20146,20 @@ app.get('/api/ibkr/trades', async (req, res) => {
         pausePct: LIQ_PAUSE_PCT
       });
     }
+    const ledgerReview = review.filter(t => !eraFilter || t.logicEra === eraFilter);
+    const brokerPositions = fresh ? reconSnap.positions : [];
+    // Small invalidation token for polling: a side change or corrected close
+    // can leave the set of open keys unchanged. Never hash fluctuating marks.
+    const ledgerVersion = crypto.createHash('sha256').update(JSON.stringify([
+      fresh, brokerPositions.map(p => [p.ticker, p.qty]), reconSnap?.issues,
+      ledgerReview.map(t => [t.key, t.reason, t.entryQty, t.exitQty]),
+      trades.map(t => [t.key, t.openQty, t.exitQty, t.lastTime])
+    ])).digest('hex').slice(0, 16);
     const tradesBody = {
       ok: true,
+      ledgerReview,
+      ledgerVersion,
+      brokerPositions,
       book: bookKind,
       era: eraFilter || 'all',
       eraCounts,
@@ -20759,7 +20222,9 @@ app.get('/api/ibkr/trades', async (req, res) => {
       fillCount: rows.length,
       errorTickers: [...new Set([...IBKR_ERROR_TRADE_TICKERS, ...IBKR_FORCE_ERROR_TICKERS])],
       reconcile: reconReport ? {
-        ok: !!reconReport.ok,
+        ok: fresh && !!reconReport.ok && !ledgerReview.length,
+        stale: !fresh,
+        ordersChecked: !!reconReport.ordersChecked,
         at: reconReport.at,
         matched: reconReport.matched || 0,
         adjusted: reconReport.adjusted || 0,

@@ -122,11 +122,16 @@ const {
   shouldAbandonStaleUnfilled,
   shouldClearFalseOpgFill,
 } = require('../lib/ibkr/held-row');
+const { sameContract, orderOwner, executionOwner, recoverableExits, acknowledgeBatch } = require('../lib/ibkr/execution-identity');
+const {
+  requestExpiry, updateQuote, holdRetryDue, recoveryTarget, verifiedOcaStop, targetComplete
+} = require('../lib/ibkr/bridge-guards');
 const {
   loadCoverQueue,
   saveCoverQueue,
   queuedJobs,
   recordCoverFill,
+  openingCoverQty,
   sessionDue: coverSessionDue,
 } = require('../lib/ibkr/cover-queue');
 const COVER_QUEUE_FILE = path.join(__dirname, 'cover-queue.json');
@@ -142,7 +147,6 @@ const { calculateRiskSize, DEFAULT_LIMITS: RISK_SIZING_LIMITS, liveTicketScale }
 const {
   tp1SoldQty,
   tp1OrderQty,
-  isFullQtyTp1,
   synthesizeTp1Px,
   synthesizeTp2Px,
   resolveRunnerTp2Px,
@@ -199,7 +203,7 @@ const {
   parseIbExecTime: parseIbExecTimeRaw,
   execHistoryFilter
 } = require('../lib/ibkr/ib-exec-time');
-const { estimateIbkrCommission, fillNeedsEstimatedCommission, applyEstimatedCommission } = require('../lib/ibkr/ib-commission');
+const { estimateIbkrCommission, fillNeedsEstimatedCommission } = require('../lib/ibkr/ib-commission');
 const {
   YAHOO_FUTURES,
   INSTRUMENT_NOTIONAL_USD,
@@ -427,27 +431,6 @@ const {
   yahooSuffixFromIbPrimary
 } = require('./listing-aliases.js');
 const { asiaUnfilledRearmReason, LSE_THROUGH_SIT_MS } = require('../lib/ibkr/asia-entry-rearm');
-
-/**
- * IB execDetails sometimes returns coarse integer prices (9988 @124) while
- * orderStatus.avgFillPrice / portfolio averageCost show the true ~123.8.
- */
-function pickFillPrice(execPrice, avgFillPrice, lastFillPrice, contract) {
-  const ep = Number(execPrice);
-  const avg = Number(avgFillPrice);
-  const last = Number(lastFillPrice);
-  const candidates = [last, avg, ep].filter(x => Number.isFinite(x) && x > 0);
-  if (!candidates.length) return ep;
-  // Prefer non-integer when exec looks truncated (common on HK/JP).
-  const coarse = Number.isFinite(ep) && Number.isInteger(ep) && ep >= 10;
-  if (coarse) {
-    if (Number.isFinite(last) && last > 0 && !Number.isInteger(last)) return last;
-    if (Number.isFinite(avg) && avg > 0 && !Number.isInteger(avg)) return avg;
-  }
-  if (Number.isFinite(last) && last > 0) return last;
-  if (Number.isFinite(ep) && ep > 0) return ep;
-  return avg;
-}
 
 function log(...a) {
   const line = [new Date().toISOString(), ...a].map(x => (typeof x === 'string' ? x : String(x))).join(' ');
@@ -1529,7 +1512,7 @@ function placeableContract(contract, exchangeOverride) {
       secType: 'FUT',
       exchange: contract.exchange || 'COMEX',
       currency: contract.currency || 'USD',
-      lastTradeDateOrContractMonth: contract.lastTradeDateOrContractMonth,
+      lastTradeDateOrContractMonth: requestExpiry(contract.lastTradeDateOrContractMonth),
       multiplier: contract.multiplier != null ? String(contract.multiplier) : undefined
     };
     if (contract.conId > 0) oc.conId = Number(contract.conId);
@@ -1560,7 +1543,8 @@ function absorbOneOffInbox(state) {
   const reports = Array.isArray(body && body.reports) ? body.reports : [];
   if (!reports.length) return;
   state.pendingReports = state.pendingReports || [];
-  const have = new Set(state.pendingReports.map(r => String(r && r.execId || '')));
+  const have = new Set([...state.pendingReports, ...(state.rejectedReports || [])]
+    .filter(r => r && r.kind !== 'commission').map(r => String(r.execId || '')));
   let n = 0;
   for (const r of reports) {
     const id = String(r && r.execId || '');
@@ -1598,9 +1582,11 @@ async function main() {
   let execRr = 0;
   let activeClientId = CLIENT_ID;
   if (!state.orderClients || typeof state.orderClients !== 'object') state.orderClients = {};
-  const orderFills = {}; // orderId -> filled qty (from orderStatus) — LOST on restart
-  const orderAvgFill = new Map(); // orderId -> { avgFillPrice, lastFillPrice, filled }
-  const lastOrderStatusLog = new Map(); // orderId -> last logged status|filled|remaining
+  const orderFills = new Map(); // row -> cumulative quantities per order
+  const orderAvgFill = new Map(); // clientId:orderId -> fill prices
+  const lastOrderStatusLog = new Map();
+  state.pendingReports ||= [];
+  const seenLiveExecs = new Set(state.pendingReports.filter(r => r.kind === 'exec').map(r => r.execId));
   // Live positions from IB (survives restarts, unlike orderFills). Keyed
   // "SYMBOL|CCY" -> { pos, contract }. Populated by the reqPositions subscription.
   const posMap = new Map();
@@ -1611,6 +1597,7 @@ async function main() {
   let lastLiveStops = [];
   let lastLiveBrackets = [];
   let lastWorkingOrders = [];
+  let completeOrdersAt = 0;
   const _seedBlocked = new Set(); // tickers/keys that failed portfolio risk this session
   const posKeyOf = c => {
     if (!c) return '';
@@ -1627,7 +1614,8 @@ async function main() {
   function heldForContract(contract) {
     if (!contract) return null;
     const direct = posMap.get(posKeyOf(contract));
-    if (direct) return direct;
+    if (direct && (!(contract.conId > 0 && direct.contract.conId > 0)
+      || Number(contract.conId) === Number(direct.contract.conId))) return direct;
     const cid = Number(contract.conId);
     if (cid > 0) {
       for (const v of posMap.values()) {
@@ -1719,8 +1707,22 @@ async function main() {
   function applyUserRequestedRestores() {
     let n = 0;
     for (const spec of USER_REQUESTED_RESTORES) {
+      // A historic one-off request is not continuing permission to buy back
+      // a flat position on every reconciliation or restart.
+      const requestedDay = Date.parse(spec.key.split('|')[2]);
       const [ticker, hz] = spec.key.split('|');
       let row = state.byKey[spec.key];
+      if (!Number.isFinite(requestedDay) || Date.now() - requestedDay > MAX_EVENT_AGE_MS) {
+        if (row?.userReentry && !row.closed && !row.entryFilled && row.parentId == null
+          && row.userRestoreReason && !ibSignedQtyForYahoo(ticker)) {
+          row.closed = true;
+          row.deferred = false;
+          row.userReentry = false;
+          row.flatReason = 'expired-one-off-restore';
+          n++;
+        }
+        continue;
+      }
       if (row && row.entryFilled && !row.closed) continue;
       const contract = (row && row.contract) || toContract(ticker);
       const held = contract ? heldForContract(contract) : null;
@@ -2014,15 +2016,24 @@ async function main() {
     const stoqey = require('@stoqey/ib');
     EventName = stoqey.EventName;
     ib = new stoqey.IBApi({ host: HOST, port: PORT, clientId: activeClientId });
+    let clientIdConflict = false;
     ib.on(EventName.error, (err, code, reqId) => {
+      if (Number(code) === 326) clientIdConflict = true;
       // 2104/2106/2158 are benign "market data farm OK" notices.
       // 10311 is a direct-route fee warning — the order is still live.
       if ([2104, 2106, 2107, 2158, 10311].includes(Number(code))) return;
+      if (Number(code) === 404) {
+        // A locate is a working order, not a reject. Its permanent ID and
+        // whyHeld are available on the corresponding orderStatus callback.
+        logOnce('ib-locate-' + reqId, 'IB 404 — order held for locate', reqId);
+        return;
+      }
       if (Number(code) === 10147) {
-        unknownOrderIds.add(Number(reqId));
-        logOnce('gone-' + reqId, 'IB 10147 — order already gone, will not re-cancel', reqId);
-        noteCancelAck(Number(reqId), 'Cancelled');
-        releasePending(Number(reqId));
+        // This socket cannot find the order. It may still be live on another client.
+        logOnce('not-found-' + reqId, 'IB 10147 — cancellation unconfirmed, checking open orders', reqId);
+        _bridgeCancelRequestedAt.delete(Number(reqId));
+        completeOrdersAt = 0;
+        forceReconcile = true;
         return;
       }
       // 10197: IB allows only one live market-data consumer per user. TWS/Gateway
@@ -2037,9 +2048,16 @@ async function main() {
             log('marketDataType switched to 3 (delayed) after error', code);
             resubscribeAllMkt('delayed-fallback');
           } catch (_) {}
-        } else if (!mdCompeteLogged) {
-          mdCompeteLogged = true;
-          log('IB error', code, '— tick stream blocked (competing live MD); using account portfolio marks for MTM');
+        } else {
+          const quote = mktById.get(Number(reqId));
+          if (quote) {
+            quote.blocked = true;
+            if (Number(code) === 10197) quote.retryAt = Date.now() + 5 * 60000;
+          }
+          if (!mdCompeteLogged) {
+            mdCompeteLogged = true;
+            log('IB error', code, '— tick stream unavailable; using account portfolio marks for MTM');
+          }
         }
         return;
       }
@@ -2147,30 +2165,37 @@ async function main() {
         }
       }
     });
-    ib.on(EventName.orderStatus, (orderId, status, filled, remaining, avgFillPrice, permId, parentId, lastFillPrice) => {
-      orderFills[orderId] = Number(filled) || 0;
+    ib.on(EventName.orderStatus, (orderId, status, filled, remaining, avgFillPrice, permId, parentId, lastFillPrice, clientId) => {
+      const owner = orderOwner(state, orderId, clientId);
+      const watched = owner?.row;
+      const pending = pendingOrders.get(Number(orderId));
+      if (!watched && (!pending || Number(pending.clientId) !== Number(clientId))) return;
+      const ref = `${clientId}:${orderId}`;
+      if (watched) {
+        if (!orderFills.has(watched)) orderFills.set(watched, new Map());
+        orderFills.get(watched).set(orderId, Number(filled) || 0);
+      }
       const avg = Number(avgFillPrice);
       const last = Number(lastFillPrice);
       if ((Number.isFinite(avg) && avg > 0) || (Number.isFinite(last) && last > 0)) {
-        orderAvgFill.set(Number(orderId), {
+        orderAvgFill.set(ref, {
           avgFillPrice: Number.isFinite(avg) && avg > 0 ? avg : null,
           lastFillPrice: Number.isFinite(last) && last > 0 ? last : null,
           filled: Number(filled) || 0
         });
       }
       const st = String(status || '');
-      const watched = rowOwningOrder(state.byKey, orderId);
       const statusSig = st + '|' + filled + '|' + remaining;
-      if (lastOrderStatusLog.get(orderId) !== statusSig
+      if (lastOrderStatusLog.get(ref) !== statusSig
         && (watched || st === 'Inactive' || st === 'Filled' || st === 'Cancelled' || st === 'ApiCancelled')) {
-        lastOrderStatusLog.set(orderId, statusSig);
-        log('orderStatus', (watched && watched.ticker) || '', 'oid=' + orderId, st,
+        lastOrderStatusLog.set(ref, statusSig);
+        log('orderStatus', (watched && watched.ticker) || '', 'client=' + clientId, 'oid=' + orderId, st,
           'filled=' + filled, 'left=' + remaining, 'avg=' + avgFillPrice);
       }
       if (st === 'Submitted' || st === 'PreSubmitted' || st === 'Filled') {
-        releasePending(Number(orderId));
-        for (const row of Object.values(state.byKey || {})) {
-          if (!row) continue;
+        if (pending && Number(pending.clientId) === Number(clientId)) releasePending(Number(orderId));
+        if (watched) {
+          const row = watched;
           if (row.tp1Id === Number(orderId)) row.tp1RoutingFailed = false;
           if (row.tp2Id === Number(orderId)) row.tp2RoutingFailed = false;
           if (row.stopId === Number(orderId)) {
@@ -2181,17 +2206,39 @@ async function main() {
           }
         }
       }
-      onOrderStatus(orderId, status, Number(filled) || 0, avg);
+      onOrderStatus(orderId, status, Number(filled) || 0, avg, owner);
     });
     // Real executions → queue a report for the AlphaSignal site (IBKR tab).
     ib.on(EventName.execDetails, (reqId, contract, exec) => {
       try {
         const orderId = Number(exec.orderId);
-        const oa = orderAvgFill.get(orderId) || {};
-        const px = pickFillPrice(exec.price, oa.avgFillPrice, oa.lastFillPrice, contract);
+        if (!exec.execId || (ACCOUNT && exec.acctNumber !== ACCOUNT)) return;
+        const oa = orderAvgFill.get(`${exec.clientId}:${orderId}`) || {};
+        // orderStatus can lag a partial fill. Never substitute the previous
+        // print or the cumulative average for this execution's price.
+        const px = Number(exec.price);
+        if (!Number.isFinite(px) || !(px > 0)) {
+          logOnce('bad-price-' + exec.execId, 'IB execution missing price — review', exec.execId);
+          return;
+        }
+        const owner = executionOwner(state, contract, exec);
+        // A history response must never trigger live callbacks or an order.
+        if (Number(reqId) > 0) {
+          if (Number(reqId) === _execHistReqId && owner) {
+            _execHistBuf.push({ contract, exec, price: px, orderId, owner,
+              timeMs: parseIbExecTime(exec.time || exec.dateTime, tzForContract(owner.row.contract)) });
+          }
+          return;
+        }
+        if (seenLiveExecs.has(exec.execId)) return;
         const coverBody = loadCoverQueue(COVER_QUEUE_FILE);
-        const coverJob = recordCoverFill(coverBody, orderId, exec, px);
+        const cover = !LIVE_ROLE && coverBody.jobs.find(j => j.status === 'sent' && Number(j.orderId) === orderId
+          && (!j.account || j.account === ACCOUNT)
+          && Number(j.clientId ?? state.orderClients[orderId]) === Number(exec.clientId)
+          && sameContract(j, contract) && ['BOT', 'BUY'].includes(exec.side));
+        const coverJob = cover && !owner && recordCoverFill({ jobs: [cover] }, orderId, exec, px, ibExecIso(exec, contract));
         if (coverJob) {
+          seenLiveExecs.add(exec.execId);
           saveCoverQueue(COVER_QUEUE_FILE, coverBody);
           const fillQty = Number(exec.shares) || 0;
           log('cover fill', coverJob.ticker, fillQty + '@' + px,
@@ -2203,9 +2250,10 @@ async function main() {
             key: coverJob.key,
             ticker: coverJob.ticker,
             hz: coverJob.hz || 'short',
-            side: 'buy',
+            side: 'sell',
             role: 'flatten',
             orderId,
+            clientId: exec.clientId, conId: contract.conId, permId: exec.permId,
             qty: fillQty,
             price: Number(px) || 0,
             currency: coverJob.currency || 'USD',
@@ -2215,43 +2263,37 @@ async function main() {
             recon: 'approved-cover',
             avgCostBefore: coverJob.avgCostBefore,
             account: ACCOUNT || '',
-            time: new Date().toISOString(),
+            time: ibExecIso(exec, contract),
           });
           saveState(state);
           return;
         }
-        // Historical pull buffer (reqExecutions). IB may tag them with the
-        // request id, or with -1/0; only skip live posting for the matching id.
-        if (_execHistReqId != null && (
-          Number(reqId) === Number(_execHistReqId) || Number(reqId) < 0 || Number(reqId) === 0
-        )) {
-          _execHistBuf.push({ contract, exec, price: px, orderId });
-          if (Number(reqId) === Number(_execHistReqId)) return;
+        if (!owner || cover) {
+          logOnce('unmatched-exec-' + exec.execId, 'Unassigned IB fill — review', exec.execId,
+            contract?.localSymbol || contract?.symbol, 'client=' + exec.clientId, 'oid=' + orderId);
+          return;
         }
-        for (const [key, row] of Object.entries(state.byKey)) {
+        {
+          const { key, row } = owner;
           const rolledOff = Number(row && (row.rolledOffConId
             || (row.rolledFrom && row.rolledFrom.conId))) || 0;
           if (rolledOff > 0 && Number(contract && contract.conId) === rolledOff) {
             log('FUTURES ROLL ignore exec on rolled-off contract', key,
               contract && (contract.localSymbol || contract.conId));
-            continue;
+            return;
           }
-          let role = null;
+          let role = owner.role;
           const fillOrderType = String(exec.orderType || '').toUpperCase();
           const isFlattenOrder = (row.closeIds || []).includes(orderId)
             || !!row.tp1CoverSentAt;
-          if (row.parentId === orderId) role = 'entry';
-          else if (row.rollInId != null && Number(row.rollInId) === orderId) role = 'entry';
-          else if (row.stopId === orderId) role = 'stop';
-          else if ((row.closeIds || []).includes(orderId)) role = 'flatten';
-          else if (row.tp2Id === orderId) {
+          if (role === 'tp2') {
             const tp2Px = runnerTp2Px(row) || Number(row.tp2Px);
             role = isLimitTp2Fill({
               fillPx: px, tp1Px: tp2Px, isSellPosition: row.side === 'sell',
               orderType: fillOrderType, isFlattenOrder
             }) ? 'tp2' : 'flatten';
           }
-          else if (row.tp1Id === orderId) {
+          else if (role === 'tp1') {
             const spec = openIfAboveSpec(row.ticker);
             const tp1Px = Number(row.tp1Px) > 0
               ? Number(row.tp1Px)
@@ -2265,45 +2307,11 @@ async function main() {
                 'px=' + px, 'tp1=' + tp1Px, 'type=' + (fillOrderType || 'n/a'));
             }
           }
-          // Side-client TP1 LMT still reports execs on client 27. Qty match is
-          // not enough — the print must be at/through TP1 and not a MKT flatten.
-          if (!role && row && !row.closed && row.entryFilled && !row.tp1Done && !isFlattenOrder) {
-            const yExec = normalizeYahooTicker(yahooFromContract(contract));
-            const yRow = normalizeYahooTicker(row.ticker);
-            const cid = Number(row.contract && row.contract.conId) || 0;
-            const cidExec = Number(contract && contract.conId) || 0;
-            const match = (cid > 0 && cidExec === cid) || (!!yExec && yExec === yRow);
-            if (match) {
-              const execSide = String(exec.side || '').toUpperCase();
-              const isClose = row.side === 'sell' ? execSide === 'BOT' : execSide === 'SLD';
-              const shares = Number(exec.shares) || 0;
-              const lot = Number(row.contract && row.contract.lotHint) || 1;
-              const held = row.contract ? heldForContract(row.contract) : null;
-              const posInDir = held
-                ? (row.side === 'sell' ? Math.max(0, -held.pos) : Math.max(0, held.pos))
-                : (Number(row.qtyTotal) || 0);
-              const spec = openIfAboveSpec(row.ticker);
-              const half = spec && spec.qty > 0
-                ? Number(spec.qty)
-                : (tp1OrderQty(posInDir || Number(row.qtyTotal) || 0, lot) || Number(row.qtySold) || 0);
-              const tp1Px = Number(row.tp1Px) > 0
-                ? Number(row.tp1Px)
-                : (spec && spec.minPx) || synthesizeTp1Px(Number(row.ibAvgFill || row.entry), row.hz || 'short', row.side === 'sell');
-              if (isClose && half > 0 && Math.abs(shares - half) < 1e-6
-                && isLimitTp1Fill({
-                  fillPx: px, tp1Px, isSellPosition: row.side === 'sell',
-                  orderType: fillOrderType, isFlattenOrder: false
-                })) {
-                role = 'tp1';
-                row.tp1Id = orderId;
-                row.qtySold = shares;
-                row.qtyRunner = Math.max(0, posInDir - shares);
-                row.qtyTotal = Math.max(Number(row.qtyTotal) || 0, posInDir, shares);
-              }
-            }
+          seenLiveExecs.add(exec.execId);
+          // A fragment of a target must not cancel protection for the remainder.
+          if (role === 'tp1' && !row.closed && targetComplete(row, exec.cumQty ?? exec.shares)) {
+            onTp1Filled(key, row);
           }
-          if (!role) continue;
-          if (role === 'tp1') onTp1Filled(key, row);
           if (role === 'tp2') recordTp2Fill(
             key, row, Number(exec.shares) || 0, 'execDetails',
             String(exec.execId || exec.id || `${orderId}:${exec.time || exec.timeStamp || ''}`)
@@ -2342,8 +2350,8 @@ async function main() {
           if (role === 'stop') {
             notifyFillTelegram('stop', key, row, px, exec.shares);
           }
-          const fillAt = new Date().toISOString();
           const cMeta = enrichSessionMeta(row.contract || contract || toContract(row.ticker));
+          const fillAt = ibExecIso(exec, cMeta);
           const phase = sessionPhase(cMeta || {}, Date.parse(fillAt));
           if (role === 'entry' && row.usPremarketEntry) {
             if (phase === 'pre' && Number(row.ibAvgFill) > 0) {
@@ -2367,6 +2375,7 @@ async function main() {
             kind: 'exec', execId: exec.execId, key,
             ticker: row.ticker, hz: row.hz, side: row.side, role,
             orderId, qty: Number(exec.shares), price: px,
+            clientId: exec.clientId, conId: contract.conId, permId: exec.permId,
             decisionId: row.decisionId || null,
             rulesVersion: row.rulesVersion || null,
             modelEntry: Number(row.entry) || null,
@@ -2425,24 +2434,16 @@ async function main() {
               });
             }
           }
-          if (Number(exec.price) !== px) {
-            log('exec captured', role, key, exec.shares + '@' + px,
-              '(IB exec.price=' + exec.price + ' avgFill=' + (oa.avgFillPrice || 'n/a') + ')');
-          } else {
-            log('exec captured', role, key, exec.shares + '@' + px);
-          }
-          break;
+          log('exec captured', role, key, exec.shares + '@' + px);
         }
       } catch (e) { log('execDetails error', e.message); }
     });
     // Only exit on disconnect AFTER a full handshake. Early "disconnected"
     // during connect usually means clientId is already taken by a zombie.
     let ibReady = false;
-    let clientIdConflict = false;
     ib.on(EventName.disconnected, () => {
       if (!ibReady) {
-        clientIdConflict = true;
-        log('IB disconnected during connect — is clientId', activeClientId, 'already in use?');
+        log('IB disconnected before handshake', HOST + ':' + PORT);
         return;
       }
       const meta = state.alertMeta || (state.alertMeta = {});
@@ -2492,9 +2493,7 @@ async function main() {
       } catch (te) {
         log('TELEGRAM: gateway-down failed', te.message);
       }
-      const clientTaken = clientIdConflict
-        || /nextValidId timeout|already in use/i.test(String(e1 && e1.message || ''));
-      if (clientTaken) {
+      if (clientIdConflict) {
         log('clientId', activeClientId, 'in use — exiting 75 so the supervisor backs off');
         e1.exitCode = 75;
       }
@@ -2551,12 +2550,12 @@ async function main() {
     try { ib.reqMarketDataType(mdType); log('marketDataType=' + mdType + (mdType === 1 ? ' (live)' : mdType === 3 ? ' (delayed)' : '')); } catch (_) {}
     // Subscribe to positions — the source of truth for how many shares are
     // actually held (orderFills is in-memory only and dies with each restart).
-    ib.on(EventName.position, (account, contract, pos) => {
+    ib.on(EventName.position, (account, contract, pos, avgCost) => {
       if (ACCOUNT && account !== ACCOUNT) return;
       const key = posKeyOf(contract);
       const quantity = Number(pos) || 0;
       if (!quantity) posMap.delete(key);
-      else posMap.set(key, { pos: quantity, contract: enrichSessionMeta(contract) });
+      else posMap.set(key, { pos: quantity, contract: enrichSessionMeta(contract), avgCost: Number(avgCost) });
     });
     ib.on(EventName.positionEnd, () => {
       const first = !positionsReady;
@@ -2766,7 +2765,8 @@ async function main() {
       } catch (e) { log('commissionReport error', e.message); }
     });
     // Account portfolio stream — IB's own mark + averageCost (true fill avg).
-    ib.on(EventName.updatePortfolio, (contract, position, marketPrice, marketValue, averageCost) => {
+    ib.on(EventName.updatePortfolio, (contract, position, marketPrice, marketValue, averageCost, unreal, realized, account) => {
+      if (ACCOUNT && account && account !== ACCOUNT) return;
       const pos = Number(position) || 0;
       const px = Number(marketPrice);
       const avgCost = Number(averageCost);
@@ -2829,16 +2829,12 @@ async function main() {
     } catch (e) { log('accountUpdates failed', e.message); }
     // Streaming ticks (secondary) — may be blocked by competing live MD (10197).
     // Live: 1=bid 2=ask 4=last 9=close | Delayed: 66/67/68/75
-    ib.on(EventName.tickPrice, (tickerId, field, price) => {
+    ib.on(EventName.marketDataType, (tickerId, type) => {
       const row = mktById.get(Number(tickerId));
-      if (!row || !(Number(price) > 0)) return;
-      const px = Number(price);
-      const now = Date.now();
-      row.lastTickAt = now;
-      if (field === 4 || field === 66) { row.last = px; row.lastAt = now; }
-      else if (field === 1 || field === 67) row.bid = px;
-      else if (field === 2 || field === 68) row.ask = px;
-      else if (field === 9 || field === 75) row.close = px;
+      if (row) row.marketDataType = Number(type);
+    });
+    ib.on(EventName.tickPrice, (tickerId, field, price) => {
+      updateQuote(mktById.get(Number(tickerId)), field, price);
     });
   } else {
     log('DRY RUN — orders are logged only. Set IBKR_DRY_RUN=0 to place paper orders.');
@@ -3298,6 +3294,14 @@ async function main() {
 
   let _openTickersCache = { at: 0, rows: [] };
   async function syncMktSubscriptions() {
+    // Retry only blocked streams after the competing session releases data.
+    for (const [id, row] of mktById) {
+      if (!row.blocked || !(row.retryAt <= Date.now())) continue;
+      try { ib.cancelMktData(id); } catch (_) {}
+      mktById.delete(id);
+      mktSubscribed.delete(row.ticker);
+      ensureMktData(row.ticker, row.contract);
+    }
     // Open AlphaSignal trades that have (or may have) a live position
     for (const row of Object.values(state.byKey)) {
       if (row.closed || !row.contract || !row.ticker) continue;
@@ -3342,6 +3346,7 @@ async function main() {
     }
     // 2) Secondary: tick stream when available (may be empty under 10197).
     for (const row of mktById.values()) {
+      if (row.blocked || (row.delayed && byTicker.has(row.ticker))) continue;
       const spreadOk = row.bid > 0 && row.ask > 0 && row.ask >= row.bid
         && ((row.ask - row.bid) / ((row.ask + row.bid) / 2) < 0.02);
       const mid = spreadOk ? (row.bid + row.ask) / 2 : null;
@@ -3630,6 +3635,14 @@ async function main() {
     if (orderId == null) return;
     if (unknownOrderIds.has(Number(orderId))) return;
     if (DRY || !ib) { log('DRY cancel', label, orderId); return; }
+    const observed = lastWorkingOrders.filter(o => Number(o.orderId) === Number(orderId));
+    const owner = clientForOrder(orderId, {
+      orderClients: state.orderClients, row: rowOwningOrder(state.byKey, orderId), managerId: activeClientId
+    });
+    if (observed.length > 1 || (observed.length && Number(observed[0].clientId) !== owner)) {
+      logOnce('cancel-owner-' + orderId, 'Cancel deferred: ambiguous or different IB client', orderId, label);
+      return;
+    }
     const api = apiForOrderId(orderId);
     if (!api) {
       log('cancel skipped — no socket for client',
@@ -3640,7 +3653,7 @@ async function main() {
     try {
       _bridgeCancelRequestedAt.set(Number(orderId), Date.now());
       api.cancelOrder(orderId);
-      log('cancel sent', label, orderId, 'client=' + clientForOrder(orderId, { orderClients: state.orderClients, row: rowOwningOrder(state.byKey, orderId), managerId: activeClientId }));
+      log('cancel sent', label, orderId, 'client=' + owner);
     } catch (e) {
       _bridgeCancelRequestedAt.delete(Number(orderId));
       log('cancel failed', label, orderId, e.message);
@@ -3683,7 +3696,7 @@ async function main() {
     const pm = portfolioMarks.get(ticker);
     if (pm && pm.price > 0) return Number(pm.price);
     for (const row of mktById.values()) {
-      if (!row || row.ticker !== ticker) continue;
+      if (!row || row.blocked || row.ticker !== ticker) continue;
       const spreadOk = row.bid > 0 && row.ask > 0 && row.ask >= row.bid;
       const mid = spreadOk ? (row.bid + row.ask) / 2 : null;
       const px = (row.last > 0 ? row.last : null) || mid || (row.close > 0 ? row.close : null);
@@ -3695,13 +3708,14 @@ async function main() {
   /** Live IB tick for US pre/post — bid/ask/last, never yesterday's close alone. */
   function ibLiveExtQuote(ticker) {
     for (const row of mktById.values()) {
-      if (!row || row.ticker !== ticker) continue;
+      if (!row || row.blocked || row.delayed || row.marketDataType > 1 || row.ticker !== ticker) continue;
       const bid = Number(row.bid) || 0;
       const ask = Number(row.ask) || 0;
       const last = Number(row.last) || 0;
       const close = Number(row.close) || 0;
       const tickAt = row.lastTickAt || row.lastAt;
       const fresh = tickAt && (Date.now() - tickAt) < 20 * 60 * 1000;
+      if (!fresh) continue;
       const lastIsClose = close > 0 && last > 0 && Math.abs(last - close) < 1e-6;
       const lastOk = last > 0 && fresh && !(lastIsClose && bid <= 0 && ask <= 0);
       const px = lastOk ? last
@@ -4393,6 +4407,7 @@ async function main() {
   function applyFillRebase(key, row, fillPx) {
     if (!row || row.closed || row.tp1Done) return false;
     if (!(Number(fillPx) > 0) || !row.contract) return false;
+    if (lastWorkingOrders.some(o => o.locateHeld && rowMatchesWorking(row, o))) return false;
     if (!(Number(row.modelEntry) > 0)) row.modelEntry = Number(row.entry);
     if (!(Number(row.modelTp1) > 0) && Number(row.tp1Px) > 0) row.modelTp1 = Number(row.tp1Px);
     if (!(Number(row.modelSl) > 0)) row.modelSl = Number(row.originalSl || row.stopPx);
@@ -4974,67 +4989,7 @@ async function main() {
     return n;
   }
 
-  /** IB already printed TP1 on a worker; manager never saw orderStatus Filled. */
-  function latchMissedTp1FromExecs() {
-    let n = 0;
-    for (const [key, row] of Object.entries(state.byKey || {})) {
-      if (!row || row.closed || row.tp1Done || !row.entryFilled || !row.contract) continue;
-      const tp1Px = Number(row.tp1Px) || 0;
-      if (!(tp1Px > 0)) continue;
-      const yRow = normalizeYahooTicker(row.ticker);
-      const cid = Number(row.contract.conId) || 0;
-      const wantClose = row.side === 'sell' ? 'BOT' : 'SLD';
-      const lot = Number(row.contract.lotHint) || 1;
-      const half = Number(row.qtySold) > 0
-        ? Number(row.qtySold)
-        : (tp1OrderQty(Number(row.qtyTotal) || 0, lot) || 0);
-      const match = (_execHistBuf || []).find((e) => {
-        if (!e || !e.exec) return false;
-        if (row.tp1Id != null && Number(e.orderId) === Number(row.tp1Id)) {
-          return isLimitTp1Fill({
-            fillPx: Number(e.price), tp1Px, isSellPosition: row.side === 'sell',
-            orderType: String(e.exec.orderType || 'LMT').toUpperCase(),
-            isFlattenOrder: false
-          });
-        }
-        const ey = normalizeYahooTicker(yahooFromContract(e.contract) || '');
-        const cidExec = Number(e.contract && e.contract.conId) || 0;
-        const same = (cid > 0 && cidExec === cid) || (!!ey && ey === yRow);
-        if (!same) return false;
-        const side = String(e.exec.side || '').toUpperCase();
-        const okSide = side === wantClose
-          || side === (wantClose === 'SLD' ? 'SELL' : 'BUY')
-          || side === (wantClose === 'SLD' ? 'S' : 'B');
-        if (!okSide) return false;
-        const qty = Number(e.exec.shares) || 0;
-        if (half > 0 && Math.abs(qty - half) > 1e-6) return false;
-        return isLimitTp1Fill({
-          fillPx: Number(e.price), tp1Px, isSellPosition: row.side === 'sell',
-          orderType: String(e.exec.orderType || 'LMT').toUpperCase(),
-          isFlattenOrder: false
-        });
-      });
-      if (!match) continue;
-      const shares = Number(match.exec.shares) || half || 0;
-      const held = heldForContract(row.contract);
-      const posInDir = held
-        ? (row.side === 'sell' ? Math.max(0, -held.pos) : Math.max(0, held.pos))
-        : 0;
-      if (shares > 0) row.qtySold = shares;
-      if (!(Number(row.qtyRunner) > 0) && Number(row.qtyTotal) > shares) {
-        row.qtyRunner = Number(row.qtyTotal) - shares;
-      }
-      if (match.orderId) row.tp1Id = Number(match.orderId);
-      onTp1Filled(key, row);
-      n++;
-      log('TSL latch: missed TP1 print recovered from IB execs', key,
-        shares + '@' + Number(match.price));
-    }
-    if (n) saveState(state);
-    return n;
-  }
-
-  function onOrderStatus(orderId, status, filled, avgFillPrice) {
+  function onOrderStatus(orderId, status, filled, avgFillPrice, owner) {
     const st = String(status || '');
     const ownCancel = (st === 'Cancelled' || st === 'ApiCancelled') && bridgeRequestedCancel(orderId);
     if (st === 'Cancelled' || st === 'ApiCancelled' || st === 'Inactive') {
@@ -5046,11 +5001,12 @@ async function main() {
       markChildUnparked(orderId, 'Inactive');
     }
     if (st === 'Cancelled' || st === 'ApiCancelled') {
+      unknownOrderIds.add(Number(orderId));
       pendingOrders.delete(Number(orderId));
       _bridgeCancelRequestedAt.delete(Number(orderId));
     }
-    for (const [key, row] of Object.entries(state.byKey)) {
-      if (row.closed) continue;
+    if (owner && !owner.row.closed) {
+      const { key, row } = owner;
       // A broker-side cancellation of a stop invalidates its LSE "ack" proof.
       // Bridge-initiated cancel/replace keeps the id until its replacement path
       // updates it, so it must not be mistaken for an externally lost stop.
@@ -5077,7 +5033,7 @@ async function main() {
         row.ibAvgFill = avgFillPrice;
         applyFillRebase(key, row, avgFillPrice);
       }
-      if (row.tp1Id === orderId && (status === 'Filled' || filled >= row.qtySold) && filled > 0) {
+      if (row.tp1Id === orderId && targetComplete(row, filled)) {
         const spec = openIfAboveSpec(row.ticker);
         const tp1Px = Number(row.tp1Px) > 0
           ? Number(row.tp1Px)
@@ -5097,7 +5053,12 @@ async function main() {
         recordTp2Fill(key, row, filled, 'orderStatus');
         saveState(state);
       }
-      if (row.stopId === orderId && status === 'Filled') {
+      if (owner.role === 'stop' && status === 'Filled') {
+        if (row.addonStopId != null && row.addonStopId !== row.stopId) {
+          // One of two stops filling is not proof that the entire lot is flat.
+          forceReconcile = true;
+          return;
+        }
         // Stop filled → position flat; cancel a still-open TP1 / TP2 (no orphan limit).
         if (row.tp1Id != null && !row.tp1Done) cancelOrder(row.tp1Id, 'tp1 after stop-out ' + key);
         if (row.tp2Id != null && !row.tp2Done) cancelOrder(row.tp2Id, 'tp2 after stop-out ' + key);
@@ -5129,8 +5090,8 @@ async function main() {
       // the sibling trade's shares (audit finding B2).
       remaining = Math.min(remaining, row.tp1Done ? row.qtyRunner : row.qtyTotal);
     } else {
-      const parentFilled = DRY ? row.qtyTotal : (orderFills[row.parentId] || 0);
-      const soldAtTp1 = row.tp1Done ? row.qtySold : (row.tp1Id != null ? (orderFills[row.tp1Id] || 0) : 0);
+      const parentFilled = DRY ? row.qtyTotal : (orderFills.get(row)?.get(row.parentId) || 0);
+      const soldAtTp1 = row.tp1Done ? row.qtySold : (orderFills.get(row)?.get(row.tp1Id) || 0);
       remaining = Math.max(0, parentFilled - soldAtTp1);
     }
     if (remaining > 0) {
@@ -5444,75 +5405,38 @@ async function main() {
   }
 
   // ── Orphan sweep: no order may outlive its trade ───────────────────────────
-  function sweepOrphans() {
-    if (DRY || !ib) return;
-    try {
-      const openIds = new Set();
-      const onOpen = (orderId) => { openIds.add(orderId); };
-      const onEnd = () => {
-        ib.off(EventName.openOrder, onOpen);
-        ib.off(EventName.openOrderEnd, onEnd);
-        let dirty = false;
-        for (const [key, row] of Object.entries(state.byKey)) {
-          if (!row.closed) continue;
-          const liveClaim = (oid) => Object.values(state.byKey || {}).some(other =>
-            other && other !== row && !other.closed
-            && (other.stopId === oid || other.tp1Id === oid || other.tp2Id === oid || other.parentId === oid));
-          for (const [label, oid] of [['stop', row.stopId], ['tp1', row.tp1Id], ['tp2', row.tp2Id], ['parent', row.parentId]]) {
-            if (oid == null) continue;
-            const dropPtr = () => {
-              if (label === 'stop') row.stopId = null;
-              else if (label === 'tp1') row.tp1Id = null;
-              else if (label === 'tp2') row.tp2Id = null;
-              else row.parentId = null;
-              dirty = true;
-            };
-            if (liveClaim(oid)) {
-              dropPtr();
-              log('ORPHAN sweep: dropped closed-row', label, oid, '— live sibling still owns it', key);
-              continue;
-            }
-            if (!openIds.has(oid)) {
-              dropPtr();
-              continue;
-            }
-            const liveSameTicker = Object.values(state.byKey || {}).some(other =>
-              other && other !== row && !other.closed
-              && String(other.ticker || '').toUpperCase() === String(row.ticker || '').toUpperCase());
-            if (liveSameTicker) {
-              dropPtr();
-              log('ORPHAN sweep: skip cancel — live row still exists for', row.ticker, label, oid);
-              continue;
-            }
-            log('ORPHAN sweep: cancelling', label, 'order', oid, 'for closed', key);
-            cancelOrder(oid, 'orphan ' + key);
-            dropPtr();
-          }
-        }
-        if (dirty) saveState(state);
-      };
-      ib.on(EventName.openOrder, onOpen);
-      ib.on(EventName.openOrderEnd, onEnd);
-      ib.reqAllOpenOrders();
-    } catch (e) { log('sweep error', e.message); }
+  function sweepOrphans(orders) {
+    // Preserve the closed row's IDs for late executions. Absence from open
+    // orders is not a cancellation acknowledgement or proof of a fill.
+    for (const order of orders) {
+      if (!(order.conId > 0)) continue;
+      const owner = orderOwner(state, order.orderId, order.clientId, order);
+      if (!owner?.row.closed || owner.role === 'flatten') continue;
+      const { row, key } = owner;
+      if (heldForContract(row.contract)?.pos || ibSignedQtyForYahoo(row.ticker)) continue;
+      if (otherOpenRowOwnsConId(state.byKey, order.conId, key)) continue;
+      cancelOrder(order.orderId, 'orphan ' + key);
+    }
   }
 
-  /**
-   * Site open + IB flat: pull IB execution history for real exit VWAP.
-   * Always also backfill commissions + replace recover-entry stamps (PH/NTAP
-   * recovered overnight with no commissionReport and a false After-hours label).
-   */
+  /** Reconcile missing exits against uniquely attributed broker executions. */
   async function recoverMissingExitFills() {
     if (DRY || !ib || !EventName || !positionsReady) return;
     if (Date.now() - lastExecRecoverAt < 8 * 60 * 1000) return;
     lastExecRecoverAt = Date.now();
     let serverTrades = null;
-    try { serverTrades = await fetchJson('/api/ibkr/trades?view=positions'); }
+    try { serverTrades = await fetchJson('/api/ibkr/trades?view=recovery&account=' + encodeURIComponent(ACCOUNT)); }
     catch (e) { log('exec-history: trades fetch failed', e.message); return; }
+    if (serverTrades.view !== 'recovery' || !ACCOUNT || serverTrades.accountId !== ACCOUNT) {
+      logOnce('history-version', 'exec-history: awaiting account-scoped recovery view');
+      return;
+    }
     const need = (serverTrades.trades || []).filter(t => {
       if (!t || !(t.openQty > 0) || !t.key) return false;
-      return ibSignedQtyForYahoo(t.ticker) === 0;
+      const held = ibSignedQtyForYahoo(t.ticker) * (t.side === 'sell' ? -1 : 1);
+      return held >= 0 && held < t.openQty;
     });
+    if (!need.length) return;
     const fromMs = Date.now() - 21 * 86400000;
     _execHistBuf = [];
     const reqId = nextExecHistId++;
@@ -5615,210 +5539,30 @@ async function main() {
       await new Promise(r => setTimeout(r, 1500));
     }
 
-    if (need.length) {
-      log('exec-history: recovering exits for', need.map(t => t.ticker).join(','));
-    }
-    const thesisOpen = new Set();
-    try {
-      const ev = await fetchJson('/api/ibkr/events?since=0&limit=4000&tail=1');
-      const last = new Map();
-      for (const e of (ev.events || [])) {
-        if (!e || !e.key || (e.type !== 'entry' && e.type !== 'exit')) continue;
-        last.set(e.key, e.type);
-      }
-      for (const [k, typ] of last) if (typ === 'entry') thesisOpen.add(k);
-    } catch (e) { log('exec-history: events fetch failed', e.message); }
-
-    if (!_execHistBuf.length) {
-      log('exec-history: no IB executions returned in window');
-    }
-
-    let queued = 0;
-    const usedExecIds = new Set(); // dual-list (AIR.DE/PA) must not reuse the same IB exit
-    // Prefer non-error / model listing first so AIR.DE claims fills before AIR.PA.
-    need.sort((a, b) => Number(!!a.errorTrade) - Number(!!b.errorTrade));
+    const used = new Set(serverTrades.trades.flatMap(t => t.fills.map(f => f.execId)));
+    for (const r of state.pendingReports) if (r.kind === 'exec') used.add(r.execId);
     for (const t of need) {
-      const aliases = yahooAliases(t.ticker);
-      const wantClose = t.side === 'sell' ? 'BOT' : 'SLD'; // close long → SELL
-      const entryMs = Date.parse(t.entryTime || 0) || 0;
-      const matches = _execHistBuf.filter((e) => {
-        const eid = String(e.exec.execId || '');
-        if (eid && usedExecIds.has(eid)) return false;
-        const ey = normalizeYahooTicker(yahooFromContract(e.contract) || '');
-        if (!ey || !aliases.has(ey)) {
-          // bare symbol match (IB AIR vs AIR.DE)
-          const sym = String((e.contract && e.contract.symbol) || '').toUpperCase();
-          const bare = String(t.ticker || '').toUpperCase().split('.')[0];
-          if (!(sym && bare && sym === bare)) return false;
-        }
-        const side = String(e.exec.side || '').toUpperCase();
-        const okSide = side === wantClose
-          || side === (wantClose === 'SLD' ? 'SELL' : 'BUY')
-          || side === (wantClose === 'SLD' ? 'S' : 'B');
-        if (!okSide) return false;
-        const ets = parseIbExecTime(e.exec.time || e.exec.dateTime || '');
-        if (Number.isFinite(ets) && entryMs && ets + 120000 < entryMs) return false;
-        return Number(e.exec.shares) > 0 && Number(e.price) > 0;
-      });
-      if (!matches.length) {
-        log('exec-history: no closing fills for', t.ticker, t.key);
-        continue;
-      }
-      // Live model thesis still open: an IB sell is a false orphan flatten
-      // (DSY.PA vs DSY.DE), not a model exit. Do not close the model key.
-      if (!t.errorTrade && thesisOpen.has(t.key)) {
-        log('exec-history: skip model close — thesis still open', t.key,
-          '(IB exit belongs on Error book, not model realised)');
-        const cid = Number((state.byKey[t.key] && state.byKey[t.key].contract
-          && state.byKey[t.key].contract.conId) || 0);
-        if (cid > 0) _orphanFlattenedConIds.add(cid);
-        if (state.byKey[t.key]) {
-          state.byKey[t.key].restoreAfterFalseOrphan = true;
-          state.byKey[t.key].entryFilled = false;
-          state.byKey[t.key].closed = false;
-          saveState(state);
-        }
-        continue;
-      }
-      let qSum = 0, vSum = 0;
-      let lastTs = null;
-      let lastExecId = null;
-      for (const m of matches) {
-        const q = Number(m.exec.shares) || 0;
-        const p = Number(m.price) || 0;
-        if (!(q > 0) || !(p > 0)) continue;
-        qSum += q;
-        vSum += q * p;
-        lastTs = m.exec.time || m.exec.dateTime || lastTs;
-        lastExecId = m.exec.execId || lastExecId;
-        if (m.exec.execId) usedExecIds.add(String(m.exec.execId));
-      }
-      if (!(qSum > 0) || !(vSum > 0)) continue;
-      const vwap = vSum / qSum;
-      const closeQty = Math.min(Number(t.openQty), qSum);
-      const fillAt = ibExecIso({ time: lastTs }, cMeta);
-      const cMeta = enrichSessionMeta(
-        (state.byKey[t.key] && state.byKey[t.key].contract)
-          || toContract(t.ticker)
-      );
-      const phase = sessionPhase(cMeta || {}, Date.parse(fillAt));
-      state.pendingReports = state.pendingReports || [];
-      state.pendingReports.push({
-        kind: 'exec',
-        execId: 'ibhist-flat-' + t.key + '-' + String(lastExecId || Date.now()),
-        key: t.key,
-        ticker: t.ticker,
-        hz: t.hz || 'short',
-        side: t.side === 'sell' ? 'sell' : 'buy',
-        role: 'flatten',
-        orderId: matches[0].orderId || null,
-        qty: closeQty,
-        price: +vwap.toFixed(6),
-        currency: (cMeta && cMeta.currency) || t.currency || 'USD',
-        ccyScale: cMeta && cMeta.penceQuoted ? 100 : 1,
-        errorTrade: !!(t.errorTrade || isForceErrorKey(t.key)),
-        session: phase,
-        sessionLabel: sessionLabel(phase),
-        recon: 'ib-exec-history',
-        markSrc: 'ibkr-exec',
-        time: fillAt
-      });
-      if (state.byKey[t.key]) {
-        state.byKey[t.key].closed = true;
-        state.byKey[t.key].updated = new Date().toISOString();
-      }
-      queued++;
-      log('exec-history: queued flatten', t.key, closeQty + '@' + vwap.toFixed(4),
-        '(' + matches.length + ' IB exec(s))');
-    }
-
-    // Site still shows a full open lot while IB already sold TP1 (the 3-day
-    // phantom-key filter used to drop GTC prints on older recommendation days).
-    const pendingIds = new Set((state.pendingReports || [])
-      .map(r => String(r && r.execId || '')).filter(Boolean));
-    const tp1Need = (serverTrades.trades || []).filter(t => {
-      if (!t || t.errorTrade || !(t.openQty > 0) || Number(t.exitQty) > 0) return false;
-      const row = state.byKey[t.key];
-      if (!row || !row.tp1Done || row.closed) return false;
-      const ibAbs = Math.abs(ibSignedQtyForYahoo(t.ticker) || 0);
-      const runner = Number(row.qtyRunner) || 0;
-      return runner > 0 && Math.abs(ibAbs - runner) < 1;
-    });
-    for (const t of tp1Need) {
-      const row = state.byKey[t.key];
-      const aliases = yahooAliases(t.ticker);
-      const wantClose = t.side === 'sell' ? 'BOT' : 'SLD';
-      const spec = openIfAboveSpec(row.ticker);
-      const tp1Px = Number(row.tp1Px) > 0
-        ? Number(row.tp1Px)
-        : (spec && spec.minPx) || 0;
-      const sold = Number(row.qtySold) || 0;
-      const matches = _execHistBuf.filter((e) => {
-        const eid = String(e.exec.execId || '');
-        if (!eid || usedExecIds.has(eid) || pendingIds.has(eid)) return false;
-        const ey = normalizeYahooTicker(yahooFromContract(e.contract) || '');
-        if (!ey || !aliases.has(ey)) {
-          const sym = String((e.contract && e.contract.symbol) || '').toUpperCase();
-          const bare = String(t.ticker || '').toUpperCase().split('.')[0];
-          if (!(sym && bare && sym === bare)) return false;
-        }
-        const side = String(e.exec.side || '').toUpperCase();
-        const okSide = side === wantClose
-          || side === (wantClose === 'SLD' ? 'SELL' : 'BUY')
-          || side === (wantClose === 'SLD' ? 'S' : 'B');
-        if (!okSide) return false;
-        const px = Number(e.price) || 0;
-        const qty = Number(e.exec.shares) || 0;
-        if (!(qty > 0) || !(px > 0)) return false;
-        if (sold > 0 && Math.abs(qty - sold) > 1e-6) return false;
-        return isLimitTp1Fill({
-          fillPx: px, tp1Px, isSellPosition: row.side === 'sell',
-          orderType: String(e.exec.orderType || 'LMT').toUpperCase(),
-          isFlattenOrder: false
+      const held = ibSignedQtyForYahoo(t.ticker);
+      const matches = recoverableExits(t, held, _execHistBuf, used);
+      for (const p of matches) {
+        const { exec, contract, owner, price } = p;
+        const phase = sessionPhase(owner.row.contract, p.timeMs);
+        state.pendingReports.push({
+          kind: 'exec', execId: exec.execId, account: ACCOUNT, key: t.key, ticker: t.ticker,
+          side: t.side, hz: t.hz, role: owner.role, qty: Number(exec.shares), price,
+          orderId: exec.orderId, clientId: exec.clientId, conId: contract.conId, permId: exec.permId,
+          currency: t.currency, ccyScale: t.ccyScale, errorTrade: !!t.errorTrade,
+          session: phase, sessionLabel: sessionLabel(phase), setupId: owner.row.setupId,
+          time: new Date(p.timeMs).toISOString(), fillOrderType: exec.orderType
         });
-      });
-      if (!matches.length) {
-        log('exec-history: no TP1 fills to restore', t.ticker, t.key);
-        continue;
-      }
-      for (const m of matches) {
-        const eid = String(m.exec.execId);
-        const px = Number(m.price);
-        const qty = Number(m.exec.shares);
-        const cMeta = enrichSessionMeta(row.contract || toContract(t.ticker));
-        const fillAt = ibExecIso({ time: m.exec.time || m.exec.dateTime }, cMeta);
-        const phase = sessionPhase(cMeta || {}, Date.parse(fillAt));
-        const comm = commissionByExec.get(eid);
-        const report = {
-          kind: 'exec', execId: eid, key: t.key,
-          ticker: t.ticker, hz: t.hz || row.hz || 'short',
-          side: t.side === 'sell' ? 'sell' : 'buy',
-          role: 'tp1', orderId: m.orderId || row.tp1Id || null,
-          qty, price: px, fillOrderType: 'LMT',
-          currency: (cMeta && cMeta.currency) || t.currency || 'USD',
-          ccyScale: cMeta && cMeta.penceQuoted ? 100 : 1,
-          session: phase, sessionLabel: sessionLabel(phase),
-          time: fillAt
-        };
-        if (comm) {
-          report.commission = comm.commission;
-          report.commissionCcy = comm.currency;
-          if (comm.realizedPNL != null) report.ibRealizedPnl = comm.realizedPNL;
-        }
-        state.pendingReports = state.pendingReports || [];
-        state.pendingReports.push(report);
-        usedExecIds.add(eid);
-        pendingIds.add(eid);
-        queued++;
-        log('exec-history: queued missing TP1', t.key, qty + '@' + px);
+        used.add(exec.execId);
+        seenLiveExecs.add(exec.execId);
+        log('exec-history: recovered', t.key, exec.execId, exec.shares + '@' + price);
       }
     }
-
-    const backfilled = backfillRealEntriesFromHistory(serverTrades, usedExecIds);
     queueCommissionPatchesFromMap();
     queueMissingCommissionPatches(serverTrades);
-    const latched = latchMissedTp1FromExecs();
-    if (queued || backfilled || latched) saveState(state);
+    if (state.pendingReports.length) saveState(state);
     await flushReports();
   }
 
@@ -5876,98 +5620,6 @@ async function main() {
     }
   }
 
-  function fillLooksSynthetic(t) {
-    if (!t) return true;
-    return (t.fills || []).some(f => f && (
-      String(f.execId || '').startsWith('recover-entry-')
-      || String(f.execId || '').startsWith('recon-entry-')
-      || f.synthetic === true
-    ));
-  }
-
-  function backfillRealEntriesFromHistory(serverTrades, alreadyUsed) {
-    if (!_execHistBuf.length) return 0;
-    const used = alreadyUsed || new Set();
-    const byKey = {};
-    for (const t of (serverTrades && serverTrades.trades) || []) {
-      if (t && t.key) byKey[t.key] = t;
-    }
-    let n = 0;
-    for (const [key, row] of Object.entries(state.byKey || {})) {
-      if (!row || !row.entryFilled || !row.ticker) continue;
-      const site = byKey[key];
-      const needs = !!(row.recoveredFromPosition) || fillLooksSynthetic(site);
-      if (!needs) continue;
-      const y = normalizeYahooTicker(row.ticker);
-      const wantOpen = row.side === 'sell' ? 'SLD' : 'BOT';
-      const recDay = Date.parse(String(key.split('|')[2] || '')) || 0;
-      const matches = _execHistBuf.filter((e) => {
-        const eid = String(e.exec.execId || '');
-        if (!eid || used.has(eid)) return false;
-        const ey = normalizeYahooTicker(yahooFromContract(e.contract) || '');
-        const sym = String((e.contract && e.contract.symbol) || '').toUpperCase();
-        const bare = String(row.ticker || '').toUpperCase().split('.')[0];
-        const tickMatch = (ey && ey === y) || !!(sym && bare && sym === bare);
-        if (!tickMatch) return false;
-        const side = String(e.exec.side || '').toUpperCase();
-        const isOpen = side === wantOpen
-          || side === (wantOpen === 'SLD' ? 'SELL' : 'BUY')
-          || side === (wantOpen === 'SLD' ? 'S' : 'B');
-        if (!isOpen || !(Number(e.exec.shares) > 0)) return false;
-        const ets = parseIbExecTime(e.exec.time || e.exec.dateTime, tzForContract(row.contract));
-        if (Number.isFinite(recDay) && recDay > 0 && Number.isFinite(ets) && ets + 18 * 3600000 < recDay) {
-          return false;
-        }
-        return true;
-      });
-      if (!matches.length) {
-        log('exec-history: no IB entry exec for recovered', key);
-        continue;
-      }
-      const cMeta = enrichSessionMeta(row.contract || toContract(row.ticker));
-      let remaining = Math.abs(Number(row.qtyTotal) || 0) || Infinity;
-      for (const m of matches) {
-        if (!(remaining > 0)) break;
-        const eid = String(m.exec.execId);
-        const qty = Number(m.exec.shares) || 0;
-        const px = Number(m.price) || 0;
-        if (!(qty > 0) || !(px > 0)) continue;
-        used.add(eid);
-        remaining -= qty;
-        const fillAt = ibExecIso(m.exec, cMeta);
-        const phase = sessionPhase(cMeta || {}, Date.parse(fillAt));
-        const comm = commissionByExec.get(eid);
-        const report = {
-          kind: 'exec', execId: eid, key,
-          ticker: row.ticker, hz: row.hz || 'short',
-          side: row.side === 'sell' ? 'sell' : 'buy', role: 'entry',
-          orderId: Number(m.exec.orderId) || null, qty, price: px,
-          currency: (cMeta && cMeta.currency) || 'USD',
-          ccyScale: cMeta && cMeta.penceQuoted ? 100 : 1,
-          errorTrade: false, time: fillAt,
-          session: phase, sessionLabel: sessionLabel(phase),
-          setupOneLot: row.oneLotRunner === true ? true : undefined
-        };
-        if (comm) {
-          report.commission = comm.commission;
-          report.commissionCcy = comm.currency;
-          if (comm.realizedPNL != null) report.ibRealizedPnl = comm.realizedPNL;
-        }
-        state.pendingReports = state.pendingReports || [];
-        if (state.pendingReports.some(r => r && String(r.execId) === eid)) continue;
-        state.pendingReports.push(report);
-        n++;
-        log('exec-history: backfill entry', key, qty + '@' + px, 'sess=' + phase,
-          comm ? ('comm=' + comm.commission) : 'no-comm');
-        if (Number(px) > 0) {
-          row.ibAvgFill = (Number(row.ibAvgFill) > 0 ? row.ibAvgFill : px);
-          applyFillRebase(key, row, row.ibAvgFill || px);
-        }
-      }
-    }
-    return n;
-  }
-
   // ── IB ↔ AlphaSignal ledger sync ───────────────────────────────────────────
   // Posts paper positions + avgCost so the site open qty / entry avg / ghost
   // opens match DU1764495. Untracked IB leftovers are reported, not invented.
@@ -6021,6 +5673,12 @@ async function main() {
     try {
       const resp = await postJson('/api/ibkr/recon', {
         positions,
+        positionsComplete: true,
+        workingOrders: Date.now() - completeOrdersAt < 5 * 60000 ? lastWorkingOrders.map(o => ({
+          orderId: o.orderId, clientId: o.clientId, conId: o.conId, yahoo: o.yahoo,
+          action: o.action, type: o.type, qty: o.qty, ocaGroup: o.ocaGroup, parentId: o.parentId,
+          locateHeld: o.locateHeld, entry: orderOwner(state, o.orderId, o.clientId, o)?.role === 'entry'
+        })) : undefined,
         marks,
         charges,
         liveStops: lastLiveStops,
@@ -6270,8 +5928,8 @@ async function main() {
       const held = row.contract ? heldForContract(row.contract) : null;
       const posInDir = held ? (row.side === 'sell' ? -held.pos : held.pos) : 0;
       const lot = Math.max(boardLotHint(row.ticker, row.contract.lotHint), 1);
-      const half = tp1OrderQty(posInDir, lot);
-      if (!(half >= lot) || half > posInDir + 1e-9) continue;
+      const target = recoveryTarget(row, posInDir, lot);
+      if (!(target >= lot) || target > posInDir + 1e-9) continue;
       if (row.tp1Id != null && !row.tp1RoutingFailed && !row.tp1SessionBlocked) continue;
       const yTp1 = normalizeYahooTicker(row.ticker);
       const closeAct = row.side === 'sell' ? 'BUY' : 'SELL';
@@ -6296,20 +5954,26 @@ async function main() {
   function listWorkingOrdersDetailed() {
     return new Promise(resolve => {
       const byId = new Map();
+      const locates = new Set();
+      const onStatus = (id, status, filled, remaining, avg, permId, parent, last, client, whyHeld) => {
+        if (permId > 0 && /\blocate\b/i.test(whyHeld || '')) locates.add(`perm:${permId}`);
+      };
       let finished = false;
       if (DRY || !EventName) return resolve({ orders: [], complete: true });
       const slots = (execSlots || []).filter(s => s && s.ready && s.api);
       const apis = slots.length ? slots : (ib ? [{ api: ib, clientId: activeClientId, manager: true }] : []);
-      if (!apis.length) return resolve({ orders: [], complete: true });
+      if (!apis.some(s => s.manager)) return resolve({ orders: [], complete: false });
       let pending = apis.length;
       const t = setTimeout(() => finish(false), 5000);
       const cleanups = [];
       const upsert = (orderId, contract, order, orderState, slot) => {
+        if (!order || (ACCOUNT && order.account && order.account !== ACCOUNT)) return;
         const st = String((orderState && orderState.status) || '');
         if (st === 'Cancelled' || st === 'Filled' || st === 'Inactive') return;
         const cid = tagOpenOrderClientId(order, slot, activeClientId);
         const row = {
           orderId,
+          parentId: Number(order.parentId) || 0,
           conId: Number(contract && contract.conId) || 0,
           action: String(order.action || '').toUpperCase(),
           type: String(order.orderType || '').toUpperCase(),
@@ -6323,14 +5987,14 @@ async function main() {
           status: st,
           clientId: cid
         };
-        for (const stateRow of Object.values(state.byKey || {})) {
-          if (stateRow && Number(stateRow.stopId) === Number(orderId)) {
-            stateRow.stopAcknowledgedAt = new Date().toISOString();
-            stateRow.stopAcknowledgedId = Number(orderId);
-            stateRow.stopAcknowledgedSource = 'openOrder';
-          }
+        const stateRow = orderOwner(state, orderId, cid, contract)?.row;
+        if (row.type === 'STP' && stateRow && Number(stateRow.stopId) === Number(orderId)) {
+          stateRow.stopAcknowledgedAt = new Date().toISOString();
+          stateRow.stopAcknowledgedId = Number(orderId);
+          stateRow.stopAcknowledgedSource = 'openOrder';
         }
-        byId.set(orderId, preferWorkerOpenOrder(byId.get(orderId), row, activeClientId));
+        const ref = order.permId > 0 ? `perm:${order.permId}` : `${cid}:${orderId}:${row.conId}`;
+        byId.set(ref, preferWorkerOpenOrder(byId.get(ref), row, activeClientId));
       };
       const finish = (allEnded) => {
         if (finished) return;
@@ -6339,36 +6003,48 @@ async function main() {
         for (const fn of cleanups) {
           try { fn(); } catch (_) {}
         }
-        resolve({ orders: [...byId.values()], complete: !!allEnded });
+        for (const ref of locates) {
+          const order = byId.get(ref);
+          if (order) order.locateHeld = true;
+        }
+        const orders = [...byId.values()];
+        if (allEnded) {
+          lastWorkingOrders = orders;
+          completeOrdersAt = Date.now();
+        } else completeOrdersAt = 0;
+        resolve({ orders, complete: !!allEnded });
       };
       for (const slot of apis) {
         const onOpen = (orderId, contract, order, orderState) =>
           upsert(orderId, contract, order, orderState, slot);
         const onEnd = () => {
+          slot.api.off(EventName.openOrderEnd, onEnd);
           pending -= 1;
           if (pending <= 0) finish(true);
         };
         try {
           slot.api.on(EventName.openOrder, onOpen);
+          slot.api.on(EventName.orderStatus, onStatus);
           slot.api.on(EventName.openOrderEnd, onEnd);
         } catch (_) {}
         cleanups.push(() => {
           try { slot.api.off(EventName.openOrder, onOpen); } catch (_) {}
+          try { slot.api.off(EventName.orderStatus, onStatus); } catch (_) {}
           try { slot.api.off(EventName.openOrderEnd, onEnd); } catch (_) {}
         });
         try {
           if (slot.manager) slot.api.reqAllOpenOrders();
           else slot.api.reqOpenOrders();
         } catch (_) {
-          pending -= 1;
-          if (pending <= 0) finish(true);
+          finish(false);
+          return;
         }
       }
     });
   }
   function listWorkingOrders() {
     return listWorkingOrdersDetailed().then(r => {
-      lastWorkingOrders = r.orders || [];
+      if (!r.complete) throw new Error('Incomplete IB order snapshot — defer protective changes');
       lastLiveStops = lastWorkingOrders
         .filter(o => o && o.type === 'STP')
         .map(o => ({
@@ -6411,6 +6087,8 @@ async function main() {
       );
       if (!hit) continue;
       row.stopId = hit.orderId;
+      row.stopClientId = hit.clientId;
+      rememberOrderClient(state.orderClients, hit.orderId, hit.clientId);
       if (hit.aux > 0) row.stopPx = hit.aux;
       row.stopRoutingFailed = false;
       row.stopSessionBlocked = false;
@@ -6437,7 +6115,7 @@ async function main() {
     if (!row || !order) return false;
     const cid = Number(row.contract && row.contract.conId) || 0;
     const y = normalizeYahooTicker(row.ticker);
-    if (cid > 0 && order.conId === cid) return true;
+    if (cid > 0 && order.conId > 0) return order.conId === cid;
     return !!y && normalizeYahooTicker(order.yahoo) === y;
   }
 
@@ -6506,7 +6184,7 @@ async function main() {
         posInDir
       );
       const lot = Math.max(boardLotHint(row.ticker, row.contract && row.contract.lotHint), 1);
-      const fullTp1 = !row.tp1Done && isFullQtyTp1(posInDir, lot);
+      const fullTp1 = !row.tp1Done && recoveryTarget(row, posInDir, lot) === posInDir;
       const closeLimits = working.filter(o =>
         o.type === 'LMT' && o.action === closeAction && rowMatchesWorking(row, o)
       );
@@ -6541,6 +6219,9 @@ async function main() {
       const existing = (row.stopId != null ? stps.find(o => o.orderId === row.stopId) : null)
         || (!row.tp1Done ? stps.find(o => !isAddonOrder(row, o.orderId)) : null);
       if (existing) {
+        if (existing.locateHeld) continue;
+        const preserveGroup = existing.ocaGroup
+          ? { ocaGroup: existing.ocaGroup, ocaType: existing.ocaType } : {};
         const ownerCid = Number(existing.clientId) || Number(state.orderClients[existing.orderId]) || 0;
         if (ownerCid > 0) {
           rememberOrderClient(state.orderClients, existing.orderId, ownerCid);
@@ -6567,6 +6248,7 @@ async function main() {
           }
           const qty = stopQty > 0 ? stopQty : existing.qty;
           transmitOrder(existing.orderId, row.contract, protectiveStopOrder(row, key, {
+            ...preserveGroup,
             orderId: existing.orderId,
             action: closeAction,
             auxPrice: wantSl,
@@ -6604,6 +6286,7 @@ async function main() {
               log('RECONCILE: cannot resize stop — no socket for client', ownerCid, key);
             } else {
               transmitOrder(existing.orderId, row.contract, protectiveStopOrder(row, key, {
+                ...preserveGroup,
                 orderId: existing.orderId,
                 action: closeAction,
                 auxPrice: existing.aux > 0 ? existing.aux : roundPx(row.stopPx, row.contract),
@@ -6674,6 +6357,8 @@ async function main() {
       row.stopAttachAttemptAt = new Date().toISOString();
       row.updated = row.stopAttachAttemptAt;
       transmitOrder(oid, row.contract, protectiveStopOrder(row, key, {
+        ...(fullTp1 && !stps.length && !closeLimits.length && qty === posInDir
+          ? { ocaGroup: ocaGroupForKey(key), ocaType: 1 } : {}),
         orderId: oid,
         action: closeAction,
         auxPrice: stp,
@@ -6687,8 +6372,7 @@ async function main() {
     return n;
   }
 
-  /** Park a live TP1 LMT: 50% on splittable names, 100% OCA with the stop on
-   *  1-lot / 1-contract names (including BZ=F). HK/JP wait for cash RTH on
+  /** Restore the setup target or the legacy split. HK/JP wait for cash RTH on
    *  the sweep; a parent fill parks immediately except during HK/JP lunch. */
   async function ensureWorkingTp1Children(workingOrders, opts = {}) {
     if (DRY || !ib) return 0;
@@ -6717,11 +6401,11 @@ async function main() {
       const phase = sessionPhase(row.contract);
       if (shouldDeferProtectiveChildren(row.contract, phase, opts)) continue;
       if (row.tp1SessionBlocked) row.tp1SessionBlocked = false;
-      const half = spec
+      const targetQty = spec
         ? Math.min(Number(spec.qty) || 0, tp1OrderQty(posInDir, lot) || Number(spec.qty) || 0)
-        : tp1OrderQty(posInDir, lot);
-      if (!(half >= lot) || half > posInDir + 1e-9) continue;
-      const fullExit = Math.abs(half - posInDir) < 1e-9;
+        : recoveryTarget(row, posInDir, lot);
+      if (!(targetQty >= lot) || targetQty > posInDir + 1e-9) continue;
+      const fullExit = Math.abs(targetQty - posInDir) < 1e-9;
       const lmts = working.filter(o =>
         o.type === 'LMT' && o.action === closeAction && rowMatchesWorking(row, o)
       );
@@ -6729,9 +6413,23 @@ async function main() {
         o.type === 'STP' && o.action === closeAction && rowMatchesWorking(row, o)
       );
       adoptAddonIds(row, adoptStops, lmts);
-      const existing = (row.tp1Id != null ? lmts.find(o => o.orderId === row.tp1Id) : null)
-        || lmts.find(o => !isAddonOrder(row, o.orderId) && Math.abs(o.qty - half) < 1e-6)
-        || lmts.find(o => !isAddonOrder(row, o.orderId));
+      const primary = lmts.filter(o => !isAddonOrder(row, o.orderId));
+      if (lmts.some(o => o.locateHeld) || primary.length > 1 || (lmts.length && !primary.length)) {
+        logOnce('tp1-review-' + key, 'TP1 held or ambiguous — leaving broker orders unchanged', key);
+        continue;
+      }
+      const existing = primary[0];
+      if (existing && (existing.orderId !== row.tp1Id || existing.clientId !== row.tp1ClientId)) {
+        logOnce('tp1-owner-' + key, 'TP1 ownership unconfirmed — review', key, existing.orderId);
+        continue;
+      }
+      const group = fullExit ? ocaGroupForKey(key) : null;
+      if (fullExit && (!verifiedOcaStop(adoptStops, row, posInDir, group)
+        || (existing && (existing.ocaGroup !== group || existing.ocaType !== 1
+          || existing.clientId !== row.stopClientId || existing.qty !== posInDir)))) {
+        logOnce('oca-review-' + key, 'Full exit needs confirmed linked stop — no cancel or replacement', key);
+        continue;
+      }
       if (existing) {
         const wantTp1 = Number(row.tp1Px);
         const slack = Math.max(Math.abs(wantTp1) * 0.001, 0.01);
@@ -6740,11 +6438,11 @@ async function main() {
           log('RECONCILE: waiting to replace TP1', key, 'have', existing.lmt, 'want', wantTp1);
           continue;
         }
-        if (row.tp1Id !== existing.orderId || row.qtySold !== half) {
-          row.tp1Id = existing.orderId;
+        if (row.qtySold !== targetQty || row.qtyTotal !== posInDir) {
+          rememberOrderClient(state.orderClients, existing.orderId, existing.clientId);
           row.qtyTotal = posInDir;
-          row.qtySold = half;
-          row.qtyRunner = Math.max(0, posInDir - half);
+          row.qtySold = targetQty;
+          row.qtyRunner = Math.max(0, posInDir - targetQty);
           if (existing.lmt > 0 && !(Number(row.modelTp1) > 0)) row.tp1Px = existing.lmt;
           row.tp1RoutingFailed = false;
           row.tp1ThroughMarket = false;
@@ -6753,41 +6451,17 @@ async function main() {
           log('RECONCILE: adopted working TP1', key, 'orderId=' + existing.orderId,
             'lmt=' + existing.lmt, 'qty=' + existing.qty, 'tif=' + existing.tif);
         }
-        if (existing.qty > half + 1e-6) {
+        if (existing.qty > targetQty + 1e-6) {
           cancelOrder(existing.orderId, 'TP1 shrink replace ' + key);
-          log('RECONCILE: waiting to replace oversized TP1', key, existing.qty, '→', half);
+          log('RECONCILE: waiting to replace oversized TP1', key, existing.qty, '→', targetQty);
           await waitCancel(existing.orderId, 4000);
-          continue;
-        }
-        for (const extra of lmts) {
-          if (extra.orderId === existing.orderId) continue;
-          if (isAddonOrder(row, extra.orderId)) continue;
-          cancelOrder(extra.orderId, 'duplicate TP1 ' + key);
         }
         continue;
       }
-      const stps = working.filter(o =>
-        o.type === 'STP' && o.action === closeAction && rowMatchesWorking(row, o)
-      );
-      const stpQty = stps.reduce((s, o) => s + (Number(o.qty) || 0), 0);
-      if (!fullExit && stpQty + half > posInDir + 1e-6 && stps.length > 1) {
-        const keep = (row.stopId != null ? stps.find(o => o.orderId === row.stopId) : null) || stps[0];
-        let cancelled = 0;
-        for (const o of stps) {
-          if (!keep || o.orderId === keep.orderId) continue;
-          if (isAddonOrder(row, o.orderId)) continue;
-          cancelOrder(o.orderId, 'free locates for TP1 ' + key);
-          cancelled++;
-        }
-        if (cancelled) {
-          log('TP1 — cancelled extra stops to free locates', key, 'n=' + cancelled);
-          for (const o of stps) {
-            if (!keep || o.orderId === keep.orderId) continue;
-            if (isAddonOrder(row, o.orderId)) continue;
-            await waitCancel(o.orderId, 4000);
-          }
-        }
-      }
+      // Another stop can belong to a separate lot. Never remove protection
+      // to free shares for a limit order.
+      if (adoptStops.length > 1 || pendingOrders.has(Number(row.tp1Id))) continue;
+      if (orderFills.get(row)?.get(row.tp1Id) > 0) continue;
       if (!onFill && row.tp1Id != null && !row.tp1RoutingFailed) {
         const lastSent = row.tp1AttachAttemptAt ? Date.parse(row.tp1AttachAttemptAt) : NaN;
         if (Number.isFinite(lastSent) && Date.now() - lastSent < 15 * 60 * 1000) continue;
@@ -6838,56 +6512,15 @@ async function main() {
         log('TP1 skip (no price)', key);
         continue;
       }
-      if (fullExit) {
-        for (const o of stps) {
-          cancelOrder(o.orderId, '1-lot OCA rebuild stop ' + key);
-        }
-        for (const o of stps) await waitCancel(o.orderId, 4000);
-        const group = ocaGroupForKey(key);
-        const stpPx = roundPx(row.stopPx, row.contract);
-        const ocaSlot = pickExecSlot();
-        const ocaClient = row.placeClientId || row.parentClientId || row.tp1ClientId
-          || row.stopClientId || (ocaSlot && ocaSlot.clientId);
-        const sid = nid(ocaClient);
-        row.stopId = sid;
-        row.stopClientId = state.orderClients[sid] || ocaClient;
-        row.placeClientId = row.stopClientId;
-        const oid = nid(row.stopClientId);
-        row.tp1Id = oid;
-        row.tp1ClientId = state.orderClients[oid] || row.stopClientId;
-        row.tp1Px = tp1Px;
-        row.qtyTotal = posInDir;
-        row.qtySold = half;
-        row.qtyRunner = 0;
-        row.ocaLinked = true;
-        row.tp1AttachAttemptAt = new Date().toISOString();
-        row.stopAttachAttemptAt = row.tp1AttachAttemptAt;
-        row.tp1RoutingFailed = false;
-        row.updated = row.tp1AttachAttemptAt;
-        if (stpPx > 0) {
-          transmitOrder(sid, row.contract, baseOrder({
-            orderId: sid, action: closeAction, orderType: 'STP',
-            auxPrice: stpPx, totalQuantity: posInDir, tif: 'GTC',
-            ocaGroup: group, ocaType: 1, transmit: true
-          }), '1-lot OCA stop ' + key);
-        }
-        transmitOrder(oid, row.contract, baseOrder({
-          orderId: oid, action: closeAction, orderType: 'LMT',
-          lmtPrice: tp1Px, totalQuantity: half, tif,
-          ocaGroup: group, ocaType: 1, transmit: true
-        }), '1-lot OCA tp1 ' + key);
-        n++;
-        log('RECONCILE: attached 1-lot OCA TP1+SL', key, closeAction, 'LMT', tp1Px, 'x' + half,
-          'STP', stpPx, 'tif=' + tif);
-        continue;
-      }
-      const oid = nidForRow(row);
+      if (fullExit && !slotByClientId(row.stopClientId)?.ready) continue;
+      const oid = fullExit ? nid(row.stopClientId) : nidForRow(row);
       row.tp1Id = oid;
       row.tp1ClientId = state.orderClients[oid] || row.placeClientId;
       row.tp1Px = tp1Px;
       row.qtyTotal = posInDir;
-      row.qtySold = half;
-      row.qtyRunner = posInDir - half;
+      row.qtySold = targetQty;
+      row.qtyRunner = posInDir - targetQty;
+      row.ocaLinked = fullExit;
       row.tp1AttachAttemptAt = new Date().toISOString();
       row.tp1RoutingFailed = false;
       row.updated = row.tp1AttachAttemptAt;
@@ -6896,13 +6529,14 @@ async function main() {
         action: closeAction,
         orderType: 'LMT',
         lmtPrice: tp1Px,
-        totalQuantity: half,
+        totalQuantity: targetQty,
+        ...(fullExit ? { ocaGroup: group, ocaType: 1 } : {}),
         tif,
         outsideRth: ORDER_OUTSIDE_RTH,
         transmit: true
       }), (spec ? 'tp1 open-if-above ' : 'tp1 attach ') + key);
       n++;
-      log('RECONCILE: attached TP1', key, closeAction, 'LMT', tp1Px, 'x' + half,
+      log('RECONCILE: attached TP1', key, closeAction, 'LMT', tp1Px, 'x' + targetQty,
         'tif=' + tif, 'exch=' + preferredExchange(row.contract));
     }
     if (n) saveState(state);
@@ -7515,43 +7149,16 @@ async function main() {
 
   //      duplicates). NEVER flatten a live model recommendation (e.g. 9988 short).
   //      Untagged IB leftovers are left alone until the model exits or manual close.
-  //   2. State rows flat at IB with no model-open key are marked closed; if the
-  //      server still shows open qty, a synthetic stop exec is reported.
+  //   2. Flat state rows can close locally; only IB prints close the fill ledger.
   async function reconcilePositions() {
     if (DRY || !ib) return;
     if (!positionsReady) { log('reconcile skipped — waiting for IB position snapshot'); return; }
     try {
-      // Local protection must not wait on AlphaSignal. A 502 used to abort
-      // this function before the 6758 cancel and the 6501 reopen.
+      // Use a complete IB snapshot before adopting or changing working orders.
       const liveOrders = await listWorkingOrdersDetailed();
-      if (!state.wrongSide6758Cancelled) {
-        const wrongSide = (liveOrders.orders || []).find(o => Number(o.orderId) === 59148332);
-        if (!wrongSide && liveOrders.complete) {
-          state.wrongSide6758Cancelled = true;
-          saveState(state);
-          log('6758 wrong-side stop already gone', 59148332);
-        } else if (wrongSide) {
-          try {
-            ib.cancelOrder(59148332);
-            log('cancel sent wrong-side 6758 SELL STP', 59148332,
-              'qty=' + wrongSide.qty, 'client=' + activeClientId, '(master)');
-            state.wrongSide6758Cancelled = true;
-            saveState(state);
-          } catch (e) {
-            log('6758 master cancel failed', e.message);
-            const cid = Number(wrongSide.clientId) || 30;
-            const slot = await ensureOwnerSlot(cid);
-            if (slot && slot.api) {
-              slot.api.cancelOrder(59148332);
-              log('cancel sent wrong-side 6758 SELL STP', 59148332, 'client=' + cid);
-              state.wrongSide6758Cancelled = true;
-              saveState(state);
-            }
-          }
-        }
-      }
+      if (!liveOrders.complete) { log('RECONCILE: incomplete working orders; defer changes'); return; }
       for (const [key, row] of Object.entries(state.byKey)) {
-        if (!row || !row.closed || !row.staleUnfilledAbandoned || !row.ticker) continue;
+        if (!row || !row.closed || !(row.staleUnfilledAbandoned || row.preReleaseCancelled) || !row.ticker) continue;
         const reopenContract = row.contract || toContract(row.ticker);
         const reopenHeld = heldForContract(reopenContract);
         const reopenPos = reopenHeld
@@ -7566,6 +7173,7 @@ async function main() {
         if (!reopenPlan.reopen) continue;
         row.closed = false;
         row.staleUnfilledAbandoned = false;
+        row.preReleaseCancelled = false;
         row.entryFilled = true;
         if (reopenPlan.stopId) {
           row.stopId = reopenPlan.stopId;
@@ -7582,38 +7190,7 @@ async function main() {
         log('RECONCILE: reopened held row', key, 'pos', reopenPos,
           'stop=' + (row.stopId || ''), 'tp1=' + (row.tp1Id || ''));
       }
-      const row6501 = state.byKey['6501.T|short|Wed Aug 19 2026'];
-      if (row6501 && !state.restored6501OriginalChildren) {
-        const origStop = (liveOrders.orders || []).find(o => Number(o.orderId) === 1);
-        const origTp = (liveOrders.orders || []).find(o => Number(o.orderId) === 2);
-        const widenTp = (liveOrders.orders || []).find(o => Number(o.orderId) === 60669125);
-        if (widenTp) {
-          const cid = Number(widenTp.clientId) || 30;
-          const slot = await ensureOwnerSlot(cid);
-          if (slot && slot.api) {
-            slot.api.cancelOrder(60669125);
-            log('cancel sent 6501 widen TP', 60669125, 'client=' + cid);
-          } else {
-            ib.cancelOrder(60669125);
-            log('cancel sent 6501 widen TP', 60669125, 'client=' + activeClientId, '(master)');
-          }
-        }
-        if (origStop && origTp) {
-          row6501.stopId = 1;
-          row6501.stopClientId = 93;
-          row6501.stopPx = Number(origStop.aux) || 4966;
-          row6501.tp1Id = 2;
-          row6501.tp1ClientId = 93;
-          row6501.tp1Px = Number(origTp.lmt) || 5744;
-          rememberOrderClient(state.orderClients, 1, 93);
-          rememberOrderClient(state.orderClients, 2, 93);
-          state.restored6501OriginalChildren = true;
-          row6501.updated = new Date().toISOString();
-          saveState(state);
-          log('6501 original children restored', 'stop=1', 'tp1=2',
-            'stp=' + row6501.stopPx, 'tp=' + row6501.tp1Px);
-        }
-      }
+      sweepOrphans(liveOrders.orders);
       applyUserRequestedRestores();
       await rollExpiredFutures();
       // tail=1 → NEWEST 2000 events (oldest-first truncation went stale past
@@ -7790,6 +7367,7 @@ async function main() {
 
       for (const [key, row] of Object.entries(state.byKey || {})) {
         if (!missedOpenDue(row, sessionPhase(row.contract || toContract(row.ticker)))) continue;
+        if (heldForContract(row.contract)?.pos || ibSignedQtyForYahoo(row.ticker)) continue;
         log('missed-open', row.ticker, key);
         if (row.parentId != null) cancelOrder(row.parentId, 'missed-open ' + key);
         if (row.stopId != null) cancelOrder(row.stopId, 'missed-open stop ' + key);
@@ -7874,6 +7452,10 @@ async function main() {
         const src = entryByKey.get(key);
         if (!src) continue;
         if (scheduledEntryReleaseAllowed(src)) continue;
+        if (heldForContract(row.contract)?.pos || ibSignedQtyForYahoo(row.ticker)) {
+          logOnce('keep-held-' + key, 'RECONCILE: refusing pre-release cancel of held position', key);
+          continue;
+        }
         log('RECONCILE: cancelling unfilled pre-release entry', key,
           'entryDate=', src.entryDate || src.t || 'missing');
         if (row.parentId != null) cancelOrder(row.parentId, 'pre-release-cancel parent ' + key);
@@ -7894,11 +7476,8 @@ async function main() {
         const existing = state.byKey[key];
         // Re-seed rows that were Hold-cancelled while a live Buy/Sell event
         // was still open (NVDA 13 Aug: history fallback matched an old Hold).
-        if (existing && existing.supersededByNewBoard) continue;
-        if (existing && !(existing.closed && existing.holdCancelledUnfilled)) continue;
-        if (existing && existing.holdCancelledUnfilled) {
-          const lastSeed = existing.holdReseedAt ? Date.parse(existing.holdReseedAt) : 0;
-          if (lastSeed && Date.now() - lastSeed < 2 * 60 * 1000) continue;
+        if (existing && !holdRetryDue(key, existing, SEED_MAX_AGE_MS)) continue;
+        if (existing) {
           existing.holdReseedAt = new Date().toISOString();
           log('RECONCILE: re-seeding hold-cancelled unfilled', key);
           saveState(state);
@@ -7949,23 +7528,6 @@ async function main() {
             contract: c, qtyTotal: posInDir, updated: new Date().toISOString(),
             recoveredFromPosition: true
           };
-          const avg = Number(portfolioAvgCost.get(normalizeYahooTicker(src.ticker)))
-            || Number(src.entry) || 0;
-          if (avg > 0) {
-            state.pendingReports = state.pendingReports || [];
-            state.pendingReports.push(applyEstimatedCommission({
-              kind: 'exec',
-              execId: `recover-entry-${key}-q${posInDir}`,
-              key, ticker: src.ticker, hz: src.hz || 'short',
-              side: src.side === 'sell' ? 'sell' : 'buy', role: 'entry',
-              orderId: null, qty: posInDir, price: avg,
-              currency: c.currency || 'USD',
-              ccyScale: c.penceQuoted ? 100 : 1,
-              errorTrade: false, synthetic: true, recon: 'recover-entry',
-              session: 'unknown', sessionLabel: '—',
-              time: src.t || src.entryDate || new Date().toISOString()
-            }));
-          }
           log('RECONCILE: recovered filled row from IB position', key, 'qty', posInDir);
           saveState(state);
           continue;
@@ -7983,8 +7545,7 @@ async function main() {
         }
       }
 
-      // 0z2. Any market: model-open + IB holds shares but site has no fill →
-      // report synthetic entry (fixes KHC "import/fill lag" untracked).
+      // Recover management state, never manufacture an execution from average cost.
       try {
         const trFill = await fetchJson('/api/ibkr/trades?view=positions');
         const siteOpen = new Set();
@@ -8024,20 +7585,6 @@ async function main() {
             state.byKey[key].entryFilled = true;
             state.byKey[key].qtyTotal = posInDir0;
             state.byKey[key].recoveredFromPosition = true;
-          }
-          const execId0 = `recover-entry-${key}-q${posInDir0}`;
-          state.pendingReports = state.pendingReports || [];
-          if (!state.pendingReports.some(r => r.execId === execId0)) {
-            state.pendingReports.push(applyEstimatedCommission({
-              kind: 'exec', execId: execId0, key, ticker: src.ticker, hz: src.hz || 'short',
-              side: src.side === 'sell' ? 'sell' : 'buy', role: 'entry',
-              orderId: null, qty: posInDir0, price: avg0,
-              currency: c0.currency || 'USD', ccyScale: c0.penceQuoted ? 100 : 1,
-              errorTrade: false, synthetic: true, recon: 'recover-entry',
-              session: 'unknown', sessionLabel: '—',
-              time: src.t || src.entryDate || new Date().toISOString()
-            }));
-            log('RECONCILE: import missing entry fill from IB', key, 'qty', posInDir0, '@', avg0);
           }
           saveState(state);
         }
@@ -8107,6 +7654,7 @@ async function main() {
       //     when the live quote is at/better than the AlphaSignal entry; else
       //     stay OPG through 09:30. Never MKT-EXT (IB queues those until RTH).
       const listedParents = await listWorkingOrdersDetailed();
+      if (!listedParents.complete) { log('RECONCILE: incomplete parent orders; defer rearm'); return; }
       const workingParentIds = new Set(
         (listedParents.orders || []).map(o => Number(o.orderId)).filter(n => n > 0)
       );
@@ -8241,7 +7789,7 @@ async function main() {
         const posInDir = held ? (row.side === 'sell' ? -held.pos : held.pos) : 0;
         // Only attribute fills to THIS parent — sibling horizons share a symbol
         // (e.g. 2914.T short filled must not mark 2914.T long filled).
-        const parentFilledQty = orderFills[row.parentId] || 0;
+        const parentFilledQty = orderFills.get(row)?.get(row.parentId) || 0;
         const handoffPartial = row.entryStyle === 'LMT-PRE'
           && isUsSetupBookBuy(row)
           && parentFilledQty > 0
@@ -8822,7 +8370,6 @@ async function main() {
       // No excess-qty trim — never reduce a live model lot (9988/0005/2914).
 
       // 1c. IB↔AS ledger sync (also runs on its own 60s timer — see postIbRecon).
-      let serverTrades = null;
       await postIbRecon();
       // Prefer real IB exit prices from execution history when site is open / IB flat.
       await recoverMissingExitFills().catch(e => log('exec-history error', e.message));
@@ -8880,53 +8427,12 @@ async function main() {
         const modelOpen = keyState.get(key) === 'open';
         const isErr = !!(row.errorTrade || ERROR_TRADE_TICKERS.has(String(row.ticker || '').toUpperCase()));
         if (modelOpen && !isErr && ibSignedQtyForYahoo(row.ticker) === 0) {
-          // Leave re-arm path for Asia chase — but still try to sync ledger if
-          // server shows open qty (exec-history above should have closed it).
-          try {
-            if (!serverTrades) serverTrades = await fetchJson('/api/ibkr/trades?view=positions');
-            const t = (serverTrades.trades || []).find(x => x.key === key);
-            if (t && t.openQty > 0) {
-              // Do not invent stopPx; wait for next exec-history / yahoo recon.
-              log('RECONCILE: model-open but IB flat — waiting exec-history/recon for', key);
-            }
-          } catch (_) { /* ignore */ }
           continue;
         }
         if (row.userReentry && !row.entryFilled) continue;
         row.closed = true;
         row.updated = new Date().toISOString();
         log('RECONCILE: marking', key, 'closed (flat at IB, model exited)');
-        try {
-          if (!serverTrades) serverTrades = await fetchJson('/api/ibkr/trades?view=positions');
-          const t = (serverTrades.trades || []).find(x => x.key === key);
-          if (t && t.openQty > 0) {
-            // Prefer portfolio / last mark over stopPx for missed fills.
-            const mk = portfolioMarks.get(normalizeYahooTicker(row.ticker));
-            const px = (mk && mk.price > 0) ? mk.price
-              : (row.ibAvgFill > 0 ? row.ibAvgFill : row.stopPx);
-            if (!(px > 0)) {
-              log('RECONCILE: skip synth stop — no price for', key);
-            } else {
-              state.pendingReports = state.pendingReports || [];
-              const fillAt = new Date().toISOString();
-              const cMeta = enrichSessionMeta(row.contract || toContract(row.ticker));
-              const phase = sessionPhase(cMeta || {}, Date.parse(fillAt));
-              state.pendingReports.push({
-                kind: 'exec', execId: `synth-${key}-${row.stopId || 'x'}`, key,
-                ticker: row.ticker, hz: row.hz, side: row.side, role: 'flatten',
-                orderId: row.stopId, qty: t.openQty, price: px,
-                currency: row.contract.currency || 'USD',
-                ccyScale: row.contract.penceQuoted ? 100 : 1,
-                session: phase,
-                sessionLabel: sessionLabel(phase),
-                synthetic: true, recon: 'bridge-missed-exit',
-                markSrc: (mk && mk.price > 0) ? 'ib-portfolio' : 'bridge-fallback',
-                time: fillAt
-              });
-              log('RECONCILE: synthetic flatten reported for', key, t.openQty + '@' + px);
-            }
-          }
-        } catch (e) { log('reconcile trades fetch failed:', e.message); }
         saveState(state);
       }
 
@@ -9092,7 +8598,7 @@ async function main() {
   // Push captured executions to AlphaSignal so the site's IBKR tab shows
   // real paper-account PnL. Reports stay queued until the server confirms.
   async function flushReports() {
-    const pending = state.pendingReports || [];
+    const pending = state.pendingReports.filter(r => !r.retryAt || r.retryAt <= Date.now());
     for (const r of pending) {
       if (!r || !r.execId || r.commission != null) continue;
       const comm = commissionByExec.get(String(r.execId));
@@ -9101,19 +8607,9 @@ async function main() {
       r.commissionCcy = comm.currency;
       if (comm.realizedPNL != null) r.ibRealizedPnl = comm.realizedPNL;
     }
-    const extra = [];
-    for (const [execId, comm] of commissionByExec) {
-      if (!comm || postedCommissionExecIds.has(execId)) continue;
-      extra.push({
-        kind: 'commission',
-        execId,
-        commission: comm.commission,
-        commissionCcy: comm.currency,
-        ibRealizedPnl: comm.realizedPNL,
-        time: new Date().toISOString()
-      });
-    }
-    const reports = pending.concat(extra);
+    // commissionReport already enqueues a patch. Do not transmit a second
+    // copy from the in-memory map on every poll while the fill is missing.
+    const reports = pending;
     if (!reports.length) return;
     try {
       for (const r of reports) {
@@ -9121,24 +8617,8 @@ async function main() {
       }
       const resp = await postJson('/api/ibkr/report', { reports, account: ACCOUNT || '' });
       if (resp && resp.ok) {
-        const accepted = new Set(resp.acceptedExecIds || []);
-        const dups = new Set(resp.dupExecIds || []);
-        const patched = new Set(resp.patchedExecIds || []);
-        const commOk = Number(resp.commissionsPatched) > 0;
-        state.pendingReports = pending.filter((r) => {
-          const id = String(r && r.execId || '');
-          if (!id) return false;
-          if (accepted.has(id) || dups.has(id) || patched.has(id)) return false;
-          if (r.kind === 'commission' && r.estimated && commOk) return false;
-          return true;
-        });
-        for (const r of extra.concat(pending.filter(x => x && x.kind === 'commission'))) {
-          const id = String(r && r.execId || '');
-          if (!id) continue;
-          if (accepted.has(id) || dups.has(id) || patched.has(id) || (r.estimated && commOk)) {
-            postedCommissionExecIds.add(id);
-          }
-        }
+        acknowledgeBatch(state, reports, resp);
+        for (const id of resp.patchedExecIds || []) postedCommissionExecIds.add(id);
         saveState(state);
         log(`Reported ${reports.length} execution(s) to AlphaSignal (stored=${resp.stored}, dup=${resp.skippedDup != null ? resp.skippedDup : resp.skipped}, phantom=${resp.skippedPhantom || 0}, commPatch=${resp.commissionsPatched || 0})`);
       }
@@ -9157,7 +8637,7 @@ async function main() {
   let lastMarks = 0;
   let lastCoverAttempt = 0;
   async function fireDueCovers() {
-    if (!positionsReady || DRY || !ib) return;
+    if (!positionsReady || DRY || LIVE_ROLE || !/^DU\d+$/.test(ACCOUNT) || !ib) return;
     if (Date.now() - lastCoverAttempt < 20000) return;
     lastCoverAttempt = Date.now();
     const body = loadCoverQueue(COVER_QUEUE_FILE);
@@ -9165,7 +8645,11 @@ async function main() {
     let working = null;
     for (const job of body.jobs) {
       if (!job || job.status !== 'queued') continue;
-      if (!coverSessionDue(job.session, new Date())) continue;
+      if (!coverSessionDue(job.session, new Date(), job)) continue;
+      if (job.session === 'TSE_OPEN') {
+        if (PORT !== 4002 || job.account !== ACCOUNT) continue;
+        working = await listWorkingOrders();
+      }
       if (job.blockIfOrder) {
         if (!working) working = await listWorkingOrders();
         if ((working || []).some(o => Number(o.orderId) === Number(job.blockIfOrder))) {
@@ -9188,10 +8672,17 @@ async function main() {
         changed = true;
         continue;
       }
-      const qty = Math.min(Number(job.qty) || 0, Math.abs(pos));
+      const qty = job.session === 'TSE_OPEN'
+        ? openingCoverQty(job, ACCOUNT, held, working, new Date())
+        : Math.min(Number(job.qty) || 0, Math.abs(pos));
       if (!(qty > 0)) continue;
+      if (Number(held.avgCost) > 0) {
+        job.avgCostBefore = held.avgCost;
+        job.avgCostAsOf = new Date().toISOString();
+      }
       const orderId = nid();
       job.orderId = orderId;
+      job.clientId = state.orderClients[orderId];
       job.sentQty = qty;
       job.status = 'sent';
       job.sentAt = new Date().toISOString();
@@ -9205,6 +8696,7 @@ async function main() {
         currency: job.currency,
         conId: job.conId,
       }, {
+        account: ACCOUNT,
         orderId,
         action: job.action || 'BUY',
         orderType: 'MKT',
@@ -9243,8 +8735,11 @@ async function main() {
     // HK afternoon reopen: chase rows that are not on a live RTH MKT yet.
     // US pre: replace IB-ignored MKT-EXT / re-seed Hold-cancelled Buys now.
     if (!forceReconcile && positionsReady) {
-      for (const row of Object.values(state.byKey)) {
-        if (row.closed && row.holdCancelledUnfilled) { forceReconcile = true; break; }
+      for (const [key, row] of Object.entries(state.byKey)) {
+        if (Date.now() - lastSweep >= 120000 && holdRetryDue(key, row, MAX_EVENT_AGE_MS)) {
+          forceReconcile = true;
+          break;
+        }
         if (row.restoreAfterFalseOrphan && !row.closed && !row.entryFilled) { forceReconcile = true; break; }
         if (row.userReentry && !row.closed && !row.entryFilled) { forceReconcile = true; break; }
         if (row.closed || row.entryFilled || !row.contract) continue;
@@ -9280,7 +8775,6 @@ async function main() {
     if (forceReconcile || Date.now() - lastSweep > SWEEP_MS) {
       forceReconcile = false;
       lastSweep = Date.now();
-      sweepOrphans();
       await reconcilePositions().catch(e => log('reconcile error', e.message));
     }
     // EOD summary is time-gated + once-per-day; cheap to check every poll.

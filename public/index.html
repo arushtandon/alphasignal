@@ -2855,7 +2855,8 @@ async function tickIbkrMtm(kind){
     const r = await fetch(ibkrTradesUrl(kind, undefined, 'mtm'), { cache: 'no-store' });
     const d = await r.json();
     if (!d.ok) throw new Error(d.error || 'bad response');
-    if (ibkrOpenKeySet(d) !== ibkrDomOpenKeySet(kind)) {
+    if (ibkrOpenKeySet(d) !== ibkrDomOpenKeySet(kind)
+      || (d.ledgerVersion && d.ledgerVersion !== ibkrBookPayload(kind)?.ledgerVersion)) {
       _ibkrMtmBusy = false;
       await renderIbkr(true, kind);
       return;
@@ -2979,7 +2980,9 @@ async function renderIbkr(force, kind){
     if (!d.ok) throw new Error(d.error || 'bad response');
     rememberIbkrBook(d, kind);
     setIbkrMtmStamp('MTM live · auto every 5s', kind);
-    if (!d.trades.length) {
+    const review = d.ledgerReview || [];
+    const broker = d.brokerPositions || [];
+    if (!d.trades.length && !review.length && !broker.length) {
       el.innerHTML = kind === 'live'
         ? '<div class="emp"><div class="emp-a">α</div><p>Live book is empty.<br>No live orders will be placed until you give a go-ahead.<br>Paper fills stay on the IBKR tabs.</p></div>'
         : '<div class="emp"><div class="emp-a">α</div><p>No '
@@ -3009,6 +3012,7 @@ async function renderIbkr(force, kind){
     const rcCorrective = rc ? (rc.correctivePending||0) : 0;
     const rcColor = !rc ? 'var(--m1)' : rcOk ? (rcCorrective ? '#F5C842' : 'var(--buy)') : ((rc.errors||0) > 0 ? 'var(--sell)' : '#F5C842');
     const rcLabel = !rc ? 'No snapshot yet'
+      : rc.stale ? 'Stale snapshot'
       : rcOk ? (rcCorrective ? 'Reconciled — corrective exits pending' : 'All trades matched')
       : ((rc.errors||0) > 0 ? 'Mismatch' : 'Differences');
     const correctiveLines = rc
@@ -3017,6 +3021,8 @@ async function renderIbkr(force, kind){
         })
       : [];
     const diffLines = [];
+    if (rc?.stale) diffLines.push('IB positions are out of date. Open quantities below reflect the ledger only.');
+    if (review.length) diffLines.push(review.length + ' trades awaiting execution records, excluded from model P&L and win rate.');
     if (rc && !rcOk) {
       (rc.issues || []).slice(0, 12).forEach(function (i) {
         diffLines.push((i.ticker || '?') + ': ' + (i.detail || i.severity || 'issue'));
@@ -3042,7 +3048,7 @@ async function renderIbkr(force, kind){
         : '<div style="font-size:11px;color:var(--m2);font-family:DM Mono,monospace;margin:-6px 0 12px;padding:10px 12px;background:var(--s1);border:1px solid var(--b1);border-radius:8px">'
           + '<div style="color:' + rcColor + ';font-weight:600;margin-bottom:6px">IBKR recon — ' + rcLabel + ' (showing differences)</div>'
           + (diffLines.length
-            ? '<ul style="margin:0;padding-left:18px;line-height:1.55">' + diffLines.map(function (l) { return '<li>' + l + '</li>'; }).join('') + '</ul>'
+            ? '<ul style="margin:0;padding-left:18px;line-height:1.55">' + diffLines.map(function (l) { return '<li>' + escMinimalHtml(l) + '</li>'; }).join('') + '</ul>'
             : '<div>Site and IB disagree — check bridge / paper positions.</div>')
           + '</div>');
     const acct = d.account || {};
@@ -3332,7 +3338,23 @@ async function renderIbkr(force, kind){
         : '<div style="padding:10px 12px;font-size:9px;color:var(--m2);font-family:DM Sans,sans-serif">No error trades since '+(d.errorPanelStart||'2026-09-08')+'. Older Error rows are archived. New unauthorized fills still land here.</div>')
       + '</details>';
 
-    el.innerHTML = cards + analysisHtml + dailyHtml + openHtml + realisedHtml + errHtml;
+    const brokerHtml = rc && !rc.stale && Array.isArray(d.brokerPositions)
+      ? '<details class="ibkr-book" style="margin-bottom:12px"'+(!rcOk?' open':'')+'>'
+        + '<summary>IB positions · whole account · '+broker.length+' open · '+escMinimalHtml(rc.at)
+        + (rc.ordersChecked ? '' : ' · orders not verified')+'</summary>'
+        + '<div style="display:flex;flex-wrap:wrap;gap:8px 18px;padding:10px">'
+        + broker.map(p => '<span>'+escMinimalHtml(p.ticker)+' · <strong>'
+          +(p.qty < 0 ? 'Short ' : 'Long ')+Math.abs(p.qty)+'</strong></span>').join('')
+        + '</div></details>' : '';
+    const reviewHtml = review.length
+      ? '<details class="ibkr-book" style="margin-bottom:12px"><summary>Pending reconciliation · '+review.length
+        +' trades · excluded from model results</summary>'
+        + '<div style="overflow-x:auto"><table><thead><tr><th>Trade</th><th>Entered</th><th>Exited</th>'
+        + '<th>IB net (symbol)</th><th>Reason</th></tr></thead><tbody>'
+        + review.map(t => '<tr><td>'+escMinimalHtml(t.key)+'</td><td>'+Number(t.entryQty)+'</td><td>'
+          +Number(t.exitQty)+'</td><td>'+(t.ibQty == null ? '—' : Number(t.ibQty))+'</td><td>'
+          +escMinimalHtml(t.reason)+'</td></tr>').join('')+'</tbody></table></div></details>' : '';
+    el.innerHTML = cards + brokerHtml + reviewHtml + analysisHtml + dailyHtml + openHtml + realisedHtml + errHtml;
     const openBox = document.getElementById(pfx+'OpenDetails');
     if (openBox) openBox.open = keepOpenOpen;
     if (keepRealisedOpen) {

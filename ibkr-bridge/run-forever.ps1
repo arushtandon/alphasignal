@@ -118,27 +118,6 @@ function Send-BridgeAlert([string]$text) {
     & $node -e "require(process.argv[1]).sendTelegramAlert(process.argv[2]).catch(e => { console.error(e.message); process.exit(1); })" -- "$PSScriptRoot\telegram.js" $text 2>&1 | Out-Null
   } catch {}
 }
-function Test-ClientIdConflict([int]$code, [string]$logPath) {
-  if ($code -eq 75) { return $true }
-  if (-not (Test-Path $logPath)) { return $false }
-  $tail = Get-Content $logPath -Tail 40 -ErrorAction SilentlyContinue
-  return [bool]($tail | Where-Object { $_ -match 'already in use|nextValidId timeout|clientId .* in use' })
-}
-function Stop-StaleBridgeNodes {
-  $killed = @()
-  $procs = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue
-  foreach ($p in $procs) {
-    $cmd = [string]$p.CommandLine
-    if ($cmd -notmatch 'bridge\.js') { continue }
-    if ($p.ProcessId -eq $PID) { continue }
-    try {
-      Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
-      $killed += $p.ProcessId
-    } catch {}
-  }
-  return $killed
-}
-
 $clientIdFails = 0
 $gatewayDownSince = $null
 $gatewayAlertedAt = $null
@@ -173,6 +152,11 @@ function Update-GatewayDownAlert {
   Send-BridgeAlert "GATEWAY DOWN: bridge supervisor is up but nothing is accepting on 127.0.0.1:$($env:IBKR_PORT) for $downMin min. IB Gateway paper is not logged in."
 }
 while ($true) {
+  if (-not (Test-GatewayListening)) {
+    Update-GatewayDownAlert
+    Start-Sleep -Seconds 15
+    continue
+  }
   $log = "$PSScriptRoot\logs\bridge-$(Get-Date -Format 'yyyy-MM-dd').log"
   $stamp = Get-Date -Format o
   $tree = Get-BridgeTreeState
@@ -187,17 +171,17 @@ while ($true) {
   # the supervisor loop while a zombie held clientId 17.
   & $node "$PSScriptRoot\bridge.js"
   $code = $LASTEXITCODE
-  $clientIdConflict = Test-ClientIdConflict $code $log
-  if ($clientIdConflict) {
+  # Only an explicit IB 326 from this launch indicates a client conflict.
+  # Never kill other bridge processes (they may manage a different account).
+  if ($code -eq 75) {
     $clientIdFails += 1
-    $killed = Stop-StaleBridgeNodes
     $steps = @(30, 60, 120, 300)
     $wait = $steps[[Math]::Min($clientIdFails - 1, $steps.Length - 1)]
-    $note = "clientId in use (fail $clientIdFails) killed=$($killed -join ',') restarting in ${wait}s"
+    $note = "clientId in use (fail $clientIdFails) restarting in ${wait}s"
     try { Add-Content -Path $log -Value "$(Get-Date -Format o) [run-forever] bridge exited (code $code) - $note" -ErrorAction SilentlyContinue } catch {}
     Write-Host "$(Get-Date -Format o) $note"
     if ($clientIdFails -ge 5 -and ($clientIdFails % 5) -eq 0) {
-      Send-BridgeAlert "BRIDGE CRASH LOOP: clientId in use, $clientIdFails failed starts. Stale node kill attempted ($($killed -join ',')). Backing off ${wait}s."
+      Send-BridgeAlert "BRIDGE CRASH LOOP: clientId in use, $clientIdFails failed starts. Backing off ${wait}s."
     }
   } else {
     $clientIdFails = 0
