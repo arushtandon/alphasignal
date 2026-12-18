@@ -237,7 +237,7 @@ test('a missing fetch is refused before it is counted', async () => {
   }
 });
 
-test('October research refuses every call except the completion list and does not count it', async () => {
+test('October research also refuses the permanently missing week without spend; November reopens research', async () => {
   const time = clock();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dan-'));
   let calls = 0;
@@ -254,11 +254,18 @@ test('October research refuses every call except the completion list and does no
   assert.equal(refused.reason, 'october-completion-only');
   assert.equal(calls, 0);
   assert.equal(dan.status().used, 0);
-  const allowed = await dan.request({
+  const missing = await dan.request({
     purpose: 'history-ai-10-week-end',
     endpoint: '/ranking',
     params: { date: '2025-07-11', aiscore: 10 },
     noRetry: true,
+  });
+  assert.equal(missing.reason, 'october-completion-only');
+  assert.equal(calls, 0);
+  assert.equal(dan.status().used, 0);
+  await time.sleep(Date.parse('2026-11-01T00:00:00Z') - time.now());
+  const allowed = await dan.request({
+    purpose: 'discovery-latest-ai-10', endpoint: '/ranking', params: { date: '2026-10-30', aiscore: 10 }
   });
   assert.equal(allowed.ok, true);
   assert.equal(calls, 1);

@@ -55,9 +55,11 @@ const {
   setupForCell,
   setupEntryPlan,
   setupExitDecision,
+  dateOf: evidenceDateOf,
   completedDailyBars,
   rebaseSetupLevels,
   evidenceMissGate,
+  setupRegimeFailure,
 } = require('./lib/strategy/evidence-setup-book');
 const {
   resolveSetupBookCell,
@@ -76,6 +78,8 @@ const {
 } = require('./lib/strategy/incubation-tier');
 const { createScanDiagnostic } = require('./lib/strategy/scan-diagnostic');
 const { writeScanDiagnostic, readLatestScanDiagnostic } = require('./lib/strategy/scan-diagnostic-store');
+const { watchRows, rankWatch, scanSummary } = require('./lib/strategy/research-candidates');
+const { dailyFeatures, dailyDanelfin } = require('./lib/strategy/danelfin-daily');
 const { layoutBoardPanes } = require('./lib/strategy/setup-book-board');
 const { morningRetryDecision, shouldAlertEmptyMorning } = require('./lib/schedule/morning-retry');
 const { buildPublicationCellRecord, freezePublishedFields } = require('./lib/strategy/publication-record');
@@ -101,6 +105,7 @@ const {
   evaluateStagePromotion,
   revertForIntegrityBreach
 } = require('./lib/risk/promotion');
+const { COHORT, strategyReadiness } = require('./lib/risk/strategy-readiness');
 const {
   isAfterDailyRecommendationRelease,
   scheduledEntryReleaseAllowed,
@@ -7521,7 +7526,7 @@ async function enrichHistoryTradeRecord(trade, caches = {}) {
   const basePx = (frozenEntry && Number.isFinite(frozenEntry) && frozenEntry > 0)
     ? frozenEntry
     : tech.currentPrice;
-  if (basePx && Number.isFinite(basePx)) {
+  if (basePx && Number.isFinite(basePx) && !usesSetupExits(trade)) {
     // Per-horizon action from the trade itself — never invent Hold for an open status.
     const hzAct = (h) => {
       const a = trade[h + 'Action'];
@@ -8255,6 +8260,7 @@ app.post('/api/danelfin/sector-probe', async (req, res) => {
   if (!ibkrEventsAuthorized(req)) return res.status(401).json({ error: 'unauthorized' });
   const { namesFromBody, FIELDS, SECTORS } = require('./lib/strategy/danelfin-sweep');
   const { createDanelfinClient } = require('./lib/integrations/danelfin-client');
+  const { rankingUrlPreview } = require('./lib/integrations/danelfin-history-pull');
   const aiscore = Number(req.body && req.body.aiscore) || 9;
   const sector = String(req.body && req.body.sector || 'information-technology').trim();
   if (!(aiscore >= 1 && aiscore <= 10)) return res.status(400).json({ error: 'aiscore 1-10' });
@@ -8286,7 +8292,7 @@ app.post('/api/danelfin/sector-probe', async (req, res) => {
     refused: result.refused === true,
     reason: result.reason || null,
     params,
-    url: `https://apirest.danelfin.com/ranking?aiscore=${aiscore}&sector=${encodeURIComponent(sector)}&fields=${encodeURIComponent(FIELDS)}`,
+    url: rankingUrlPreview(params),
     namesCount: parsed.names.length,
     capped: parsed.capped === true,
     sampleNames: parsed.names.slice(0, 20),
@@ -8372,7 +8378,7 @@ app.get('/api/dashboard/picks', (req, res) => {
   const fromDisk = loadDashboardPicksFile();
   if (fromDisk) dashboardPicksCache = fromDisk;
   if (!dashboardPicksCache || !dashboardPicksCache.dashData) {
-    return res.json({ version: DASHBOARD_PICKS_VERSION, dashData: null, dashTs: null, summary: '' });
+    return res.json({ version: DASHBOARD_PICKS_VERSION, dashData: null, dashTs: null, summary: '', scan: dashboardScanSummary(null) });
   }
   // The daily published board is a point-in-time recommendation set. Intraday
   // score/cooldown changes drive exits separately; they must not silently erase
@@ -8402,6 +8408,7 @@ app.get('/api/dashboard/picks', (req, res) => {
   res.json({
     version: dashboardPicksCache.version,
     schemaVersion: dashboardPicksCache.schemaVersion || 1,
+    scan: dashboardScanSummary(dashData),
     dashTs: dashboardPicksCache.dashTs,
     filteredAt: dashboardPicksCache.filteredAt || null,
     picksAgeHours: dashboardPicksCache.dashTs
@@ -8492,13 +8499,14 @@ app.post('/api/setup-book/piotroski-refresh', (req, res) => {
 });
 
 app.get('/api/setup-book/status', (req, res) => {
+  const ledger = { fills: readIbkrFillRows(), account: PAPER_ACCOUNT };
   res.json({
     enabled: setupBookEnabled(),
     paperExecution: setupBookPaperExecutionEnabled(),
     capitalPool: capitalPoolEnabled(),
     cells: require('./lib/strategy/setup-book').CELLS,
-    pnl: setupBookPnlViews(tradeHistory, { fills: readIbkrFillRows() }),
-    runtime: evaluateSetupBookPauses(tradeHistory, { notify: false, fills: readIbkrFillRows() }).state,
+    pnl: setupBookPnlViews(tradeHistory, ledger),
+    runtime: evaluateSetupBookPauses(tradeHistory, { ...ledger, notify: false, dryRun: true }).state,
     capital: setupBookCapitalView(),
     incubation: {
       label: INCUBATION_LABEL,
@@ -8674,6 +8682,39 @@ let universeShortlist = null;
 let universeScanState = { running: false, startedAt: 0, total: 0, done: 0, ok: 0, lastError: null, lastFinishedAt: 0 };
 let lastScanDiagnostic = null;
 let activeScanDiagnostic = null;
+let publishedScan;
+let nextRankingCheck = 0;
+
+function dashboardScanSummary(dashData) {
+  if (!isAfterDailyRecommendationRelease()) return null;
+  if (publishedScan === undefined) publishedScan = readLatestScanDiagnostic(DATA_DIR);
+  const today = singaporeDateKey();
+  // The winter scan and US ranking both start at 05:10 SGT. If prices
+  // finished first, retry the local cache only, never a new vendor request.
+  const pending = publishedScan?.pendingRanking;
+  if (pending && publishedScan.sgtDay === today && Date.now() >= nextRankingCheck) {
+    nextRankingCheck = Date.now() + 60000;
+    const list = readLiveAi10(pending.date, true);
+    if (list) {
+      publishedScan.danelfin = dailyDanelfin(pending.rows, pending.date, list, watchExclusions());
+      if (publishedScan.danelfin) delete publishedScan.pendingRanking;
+    }
+  }
+  return scanSummary(publishedScan, today, dashPaneTickers(dashData));
+}
+
+function watchExclusions() {
+  const excluded = new Set();
+  for (const h of tradeHistory) {
+    if (LIVE_STATUSES.has(String(h[(h.hz || 'short') + 'Status'] || h.status || 'open').toLowerCase())) {
+      for (const alias of historyTickerMatchSet(h.ticker)) excluded.add(alias);
+    }
+  }
+  for (const p of loadIbkrReconReport(PAPER_ACCOUNT)?.positions || []) {
+    if (Number(p.qty)) for (const alias of historyTickerMatchSet(p.ticker)) excluded.add(alias);
+  }
+  return excluded;
+}
 
 function beginScanDiagnostic(meta) {
   activeScanDiagnostic = createScanDiagnostic(meta, EVIDENCE_SETUPS, setupId => ({
@@ -8692,6 +8733,7 @@ function finishScanDiagnostic(extra) {
   activeScanDiagnostic = null;
   try {
     if (lastScanDiagnostic.dryRun !== true) {
+      publishedScan = lastScanDiagnostic;
       writeScanDiagnostic(DATA_DIR, lastScanDiagnostic.sgtDay, lastScanDiagnostic);
     }
   } catch (error) {
@@ -8824,7 +8866,7 @@ async function evidenceBars(symbol) {
   );
 }
 
-async function evidenceSetupPlans(sym, marketRaw, daily) {
+async function evidenceSetupPlans(sym, marketRaw, daily, snapshot) {
   if (!setupBookEnabled()) return [];
   const market = canonicalEvidenceMarket(marketRaw, sym);
   const dailyBars = Array.isArray(daily) ? daily.length : 0;
@@ -8834,8 +8876,8 @@ async function evidenceSetupPlans(sym, marketRaw, daily) {
     .filter(setup => setup && setup.kind !== 'current_engine' && !isSetupPaused(setup.id));
   if (!setups.length || !Array.isArray(daily) || daily.length < 275) return [];
   const benchmark = EVIDENCE_BENCHMARK[market];
-  const rawMarketBars = benchmark ? await evidenceBars(benchmark) : null;
-  const marketBars = completedDailyBars(rawMarketBars, market);
+  const rawMarketBars = snapshot ? snapshot.raw : benchmark ? await evidenceBars(benchmark) : null;
+  const marketBars = snapshot ? snapshot.bars : completedDailyBars(rawMarketBars, 'US');
   if (activeScanDiagnostic) {
     activeScanDiagnostic.noteMarket(market, benchmark, rawMarketBars, marketBars);
   }
@@ -8846,11 +8888,6 @@ async function evidenceSetupPlans(sym, marketRaw, daily) {
     }
     return [];
   }
-  const sectorSymbol = sectorEtfForSymbol(sym);
-  const rawSectorBars = sectorSymbol && sectorSymbol !== sym
-    ? (await evidenceBars(sectorSymbol) || rawMarketBars)
-    : marketBars;
-  const sectorBars = completedDailyBars(rawSectorBars, market);
   const completedBars = completedDailyBars(daily, market);
   if (completedBars.length < 275) {
     if (activeScanDiagnostic) {
@@ -8858,15 +8895,32 @@ async function evidenceSetupPlans(sym, marketRaw, daily) {
     }
     return [];
   }
+  // A market-wide veto is identical for each name on the same signal date.
+  // Check it before fetching sector prices or constructing per-name indices.
+  const signalDate = new Date(completedBars.at(-1).t * 1000).toISOString().slice(0, 10);
+  const eligible = setups.filter(setup => {
+    const key = `${setup.id}|${signalDate}`;
+    const blocked = snapshot?.gates.has(key) ? snapshot.gates.get(key)
+      : setupRegimeFailure(setup, marketBars, signalDate);
+    snapshot?.gates.set(key, blocked);
+    if (blocked) activeScanDiagnostic?.drop(setup.id, sym, blocked);
+    return !blocked;
+  });
+  if (!eligible.length) return [];
+  const sectorSymbol = sectorEtfForSymbol(sym);
+  const rawSectorBars = sectorSymbol && sectorSymbol !== sym
+    ? (await evidenceBars(sectorSymbol) || marketBars) : marketBars;
+  const sectorBars = completedDailyBars(rawSectorBars, market);
+  if (snapshot && !snapshot.regime) snapshot.regime = buildMarketRegime(marketBars);
   const context = {
     bars: completedBars,
     marketBars,
     sectorBars,
-    marketRegime: buildMarketRegime(marketBars),
+    marketRegime: snapshot?.regime || buildMarketRegime(marketBars),
   };
   const signalIndex = completedBars.length - 1;
   const plans = [];
-  for (const setup of setups) {
+  for (const setup of eligible) {
     const plan = setupEntryPlan(setup.id, context, signalIndex);
     if (plan) {
       if (activeScanDiagnostic) {
@@ -8886,7 +8940,7 @@ async function evidenceSetupPlans(sym, marketRaw, daily) {
 }
 
 /** Fast per-symbol quant: OHLCV → quantSignal ×3 → structural caps. No network overlays. */
-async function scanSymbolQuant(sym, marketRaw = '') {
+async function scanSymbolQuant(sym, marketRaw = '', benchmarks = {}) {
   let daily = await fetchOHLCV(sym, '2y', '1d').catch(() => null);
   if (!daily || daily.length < 100) daily = await fetchOHLCV(sym, '1y', '1d').catch(() => null);
   if (!daily || daily.length < 60) {
@@ -8905,28 +8959,37 @@ async function scanSymbolQuant(sym, marketRaw = '') {
     long: computeQuantSignal(data, fund, 'long')
   };
   applyTierScoreCaps(qs);
-  const setupPlans = await evidenceSetupPlans(sym, marketRaw, daily);
+  const market = canonicalEvidenceMarket(marketRaw, sym);
+  const setupPlans = await evidenceSetupPlans(sym, marketRaw, daily, benchmarks[market]);
   const engineGate = {};
   if (Number(data.currentPrice) > 0) {
     for (const hz of ['short', 'medium', 'long']) {
       const sig = qs[hz];
       if (!sig || sig.action !== 'Buy' || !(Number(sig.buyScore) >= 62)) continue;
+      if (setupForCell(market, hz, 'buy')?.kind !== 'current_engine') continue;
+      if (isSLCooldownActive(sym, hz) || /SL cooldown/i.test(sig.tierLabel || '') || /SL cooldown/i.test(sig.rating || '')) {
+        engineGate[hz] = 'SL cooldown';
+        continue;
+      }
       const probe = { ticker: sym };
       probe[hz + 'Action'] = 'Buy';
-      probe[hz + 'Conf'] = Number(sig.winRateHint) || 0;
+      probe[hz + 'Conf'] = sig.winRateHint || Math.max(sig.buyScore, sig.sellScore || 0);
       probe[hz + 'Rating'] = sig.rating || 'Buy';
       probe[hz + 'Score'] = sig.buyScore;
       try {
         applyServerPriceLevels(probe, data.currentPrice, data, fund);
-        engineGate[hz] = probe[hz + 'Action'] === 'Buy'
-          && Number(probe[hz + 'Entry']) > 0
-          && Number(probe[hz + 'StopLoss']) > 0;
+        engineGate[hz] = enginePublicationGate(probe, hz);
       } catch (_) {
-        engineGate[hz] = false;
+        engineGate[hz] = 'price level calculation failed';
       }
     }
   }
-  return { sym, cp: data.currentPrice, qs, setupPlans, engineGate };
+  const completed = completedDailyBars(daily, market);
+  const research = market === 'Commodities & Crypto' ? [] : watchRows({
+    symbol: sym, market, bars: completed, marketBars: benchmarks[market]?.bars,
+  });
+  const danelfinFeatures = market === 'US' ? dailyFeatures(sym, completed) : null;
+  return { sym, cp: data.currentPrice, qs, setupPlans, engineGate, research, danelfinFeatures };
 }
 
 /** Pick top-N buy + top-N sell per horizon, union → shortlist (ranked by best score).
@@ -8937,7 +9000,7 @@ function buildShortlistFromRows(rows, perSide = UNIVERSE_PER_HZ_SIDE) {
   if (setupBookEnabled()) {
     const entries = [];
     for (const row of rows) {
-      const market = canonicalEvidenceMarket(row.market, row.sym);
+      const market = canonicalEvidenceMarket(UNIVERSE_MARKET_LABEL[row.market] || row.market, row.sym);
       const enginePlans = ['short', 'medium', 'long'].flatMap(horizon => {
         const setup = setupForCell(market, horizon, 'buy');
         const signal = row.qs?.[horizon];
@@ -8949,10 +9012,13 @@ function buildShortlistFromRows(rows, perSide = UNIVERSE_PER_HZ_SIDE) {
           }
           return [];
         }
-        if (activeScanDiagnostic) {
-          activeScanDiagnostic.trigger(setup.id, row.sym);
-          activeScanDiagnostic.plan(setup.id, row.sym);
+        activeScanDiagnostic?.trigger(setup.id, row.sym);
+        const gate = row.engineGate?.[horizon];
+        if (gate !== true) {
+          activeScanDiagnostic?.drop(setup.id, row.sym, typeof gate === 'string' ? gate : 'no valid price levels');
+          return [];
         }
+        activeScanDiagnostic?.plan(setup.id, row.sym);
         return [{
           setupId: setup.id,
           kind: 'current_engine',
@@ -8960,7 +9026,7 @@ function buildShortlistFromRows(rows, perSide = UNIVERSE_PER_HZ_SIDE) {
           experimental: true,
           expectedPf: setup.expectedPf,
           signalDate: singaporeDateKey(),
-          passesPublishGate: row.engineGate?.[horizon] === true,
+          passesPublishGate: true,
         }];
       });
       const plans = [...(Array.isArray(row.setupPlans) ? row.setupPlans : []), ...enginePlans];
@@ -9079,9 +9145,11 @@ async function runUniverseScan(opts = {}) {
         reason,
         dryRun: opts.dryRun === true,
       });
+      const benchmarks = {};
       for (const [market, symbol] of Object.entries(EVIDENCE_BENCHMARK)) {
         const rawBars = await evidenceBars(symbol);
-        activeScanDiagnostic.noteMarket(market, symbol, rawBars, completedDailyBars(rawBars, market));
+        benchmarks[market] = { raw: rawBars, bars: completedDailyBars(rawBars, 'US'), gates: new Map() };
+        activeScanDiagnostic.noteMarket(market, symbol, rawBars, benchmarks[market].bars);
       }
       for (const name of universe) {
         const market = canonicalEvidenceMarket(UNIVERSE_MARKET_LABEL[name.market] || name.market, name.t);
@@ -9090,7 +9158,7 @@ async function runUniverseScan(opts = {}) {
       for (let off = 0; off < universe.length; off += conc) {
         const slice = universe.slice(off, off + conc);
         const settled = await Promise.allSettled(slice.map(u =>
-          scanSymbolQuant(u.t, UNIVERSE_MARKET_LABEL[u.market] || u.market)));
+          scanSymbolQuant(u.t, UNIVERSE_MARKET_LABEL[u.market] || u.market, benchmarks)));
         settled.forEach((s, ix) => {
           universeScanState.done++;
           if (s.status === 'fulfilled' && s.value) {
@@ -9101,7 +9169,20 @@ async function runUniverseScan(opts = {}) {
         });
         await new Promise(r => setTimeout(r, 120)); // gentle on data vendors
       }
+      if (!rows.length) throw new Error('No usable daily data in scan');
       const shortlist = buildShortlistFromRows(rows);
+      activeScanDiagnostic.meta.scanned = rows.length;
+      activeScanDiagnostic.meta.total = universe.length;
+      const excluded = watchExclusions();
+      activeScanDiagnostic.meta.research = rankWatch(rows.flatMap(row => row.research), excluded, sectorKeyForSymbol, 10);
+      const date = evidenceDateOf(benchmarks.US?.bars?.at(-1));
+      if (date) {
+        const features = rows.map(row => row.danelfinFeatures)
+          .filter(row => row?.date === date && !excluded.has(row.symbol) && (row.short || row.medium || row.long));
+        const daily = dailyDanelfin(features, date, readLiveAi10(date, true), excluded);
+        if (daily) activeScanDiagnostic.meta.danelfin = daily;
+        else if (features.length) activeScanDiagnostic.meta.pendingRanking = { date, rows: features };
+      }
       const byMarket = {};
       shortlist.forEach(s => { byMarket[s.market] = (byMarket[s.market] || 0) + 1; });
       const shortlistPayload = {
@@ -9190,6 +9271,32 @@ function dashActionRating(buy, sell) {
 // ticker/horizon/side) so the autonomous scan records history WITHOUT needing any
 // browser open. Mirrors the client's mkRecord shape closely enough for renderHist
 // and the path-aware PnL refresh to work.
+// Bind an MR decision to its actual published setup. The generic engine can
+// legitimately say Hold (or Sell) for that same ticker on the same day.
+function publishedSetupDecision(row, hz, asOf) {
+  const pub = row.setupPublication;
+  const { entry, target1, stop } = pub.levels;
+  const checks = {
+    publication: pub.setupId === row.setupId && pub.horizon === hz && pub.ticker === row.ticker,
+    signal: row[hz + 'Action'] === 'Buy' && pub.side === 'buy',
+    levels: entry > stop && stop > 0 && target1 > entry,
+    bracket: bracketEnabled('buy', hz),
+    cooldown: !isSLCooldownActive(row.ticker, hz),
+    active: !isSetupPaused(row.setupId),
+  };
+  const rejectionReasons = Object.keys(checks).filter(k => !checks[k]);
+  const eligible = !rejectionReasons.length;
+  return createDecisionSnapshot({
+    asOf, ticker: row.ticker, horizon: hz, entry, stop, target: target1,
+    signal: { buyScore: pub.score, sellScore: 0 },
+    decision: { action: eligible ? 'Buy' : 'Hold', rating: eligible ? row[hz + 'Rating'] : 'Hold',
+      candidateAction: 'Buy', confidence: pub.confidence, rewardRisk: rewardRiskRatio(entry, target1, stop, false),
+      eligible, checks, rejectionReasons },
+    context: { setupId: pub.setupId, publicationId: pub.publicationId, signalDate: pub.signalDate,
+      market: pub.market, policyVersions: pub.policyVersions, entryPending: !!row.entryPending },
+  }, DECISION_POLICY);
+}
+
 function serverPicksToHistoryRecords(dashData) {
   const ts = new Date().toISOString();
   const mk = (s, side, hz) => {
@@ -9224,9 +9331,15 @@ function serverPicksToHistoryRecords(dashData) {
       revalidatedAt: ts, analyticsVersion: 2,
       _fromServerScan: true
     };
+    const decision = s.decisionSnapshots?.[hz];
+    if (decision?.decisionId) {
+      record.decisionSnapshots = { [hz]: decision };
+      record[hz + 'DecisionId'] = decision.decisionId;
+    }
     if (s.setupId) {
       copyPublicationFields(record, s);
       record.setupId = s.setupId;
+      if (usesSetupExits(record)) record[hz + 'TrailingSL'] = false;
       record.setupTag = s.setupTag || `SETUP_BOOK:${s.setupId}`;
       record.ledgerNamespace = `SETUP_BOOK:${s.setupId}`;
     }
@@ -9244,6 +9357,16 @@ function serverPicksToHistoryRecords(dashData) {
 
 let serverPicksGenerating = false;
 
+// Check the actual rounded levels at both shortlist and final publication.
+function enginePublicationGate(row, hz) {
+  if (row[hz + 'Action'] !== 'Buy') return row[hz + 'GateReason'] || 'action not Buy';
+  const conf = Number(row[hz + 'Conf']) || 0;
+  if (conf < PICKS_MIN_CONF) return `Conf ${conf}% < ${PICKS_MIN_CONF}%`;
+  const minRR = minRrForSymbol(row.ticker, PICKS_MIN_RR);
+  return levelsMeetMinRR(row[hz + 'Entry'], row[hz + 'Target1'], row[hz + 'StopLoss'], false, minRR)
+    ? true : `RR < ${minRR}`;
+}
+
 function applyCurrentEnginePlan(row, setup) {
   const hz = setup.horizon;
   for (const horizon of ['short', 'medium', 'long']) {
@@ -9255,21 +9378,15 @@ function applyCurrentEnginePlan(row, setup) {
     row[horizon + 'Conf'] = 0;
     row[horizon + 'Analysis'] = 'No validated setup';
   }
-  const entry = Number(row[hz + 'Entry']);
-  const target = Number(row[hz + 'Target1']);
-  const stop = Number(row[hz + 'StopLoss']);
   const engineConf = Number(row[hz + 'Conf']) || 0;
   row.cellWinRate = setup.confidence;
   row[hz + 'Conf'] = engineConf;
-  const confOk = engineConf >= PICKS_MIN_CONF;
-  const rrOk = levelsMeetMinRR(entry, target, stop, false, minRrForSymbol(row.ticker, PICKS_MIN_RR));
-  const levelsIntact = row[hz + 'Action'] === 'Buy' && entry > 0 && stop > 0 && confOk && rrOk;
-  if (row[hz + 'Action'] === 'Buy' && !levelsIntact) {
+  const gate = enginePublicationGate(row, hz);
+  if (row[hz + 'Action'] === 'Buy' && gate !== true) {
     if (writeOpenRowAction(row, hz, 'Hold')) row[hz + 'Rating'] = 'Hold';
-    if (!confOk) row[hz + 'GateReason'] = `Conf ${engineConf}% < ${PICKS_MIN_CONF}%`;
-    else if (!rrOk) row[hz + 'GateReason'] = 'RR < 1.1';
+    row[hz + 'GateReason'] = gate;
   }
-  if (levelsIntact) {
+  if (gate === true) {
     row[hz + 'Rating'] = 'Strong Buy';
     row.action = 'Buy';
   } else {
@@ -9374,6 +9491,11 @@ function applyEvidenceSetupPlanToRow(row, plan, entryOverride = null) {
   row.setupInputs = Object.freeze({ ...plan.inputs });
   row.setupLevels = Object.freeze({ ...levels });
   row.setupExits = Object.freeze({ ...plan.exits });
+  // An unavailable quote cannot turn the signal close into a simulated fill.
+  if (row.entryFinalized !== true) {
+    row.entryPending = true;
+    row.entrySource = 'pending next session open';
+  }
   row.setupTag = `SETUP_BOOK:${setup.id}`;
   row.setupPlanVersion = plan.testedId;
   row.setupPublication = buildPublicationCellRecord({
@@ -9392,6 +9514,7 @@ function applyEvidenceSetupPlanToRow(row, plan, entryOverride = null) {
     exits: plan.exits,
     policyVersions: {
       setupBook: plan.testedId,
+      cohort: COHORT,
       publication: 'immutable-v1',
     },
   });
@@ -9407,7 +9530,19 @@ async function generateServerPicksFromShortlist(opts = {}) {
   const list = Array.isArray(opts.shortlistOverride)
     ? opts.shortlistOverride
     : (universeShortlist && Array.isArray(universeShortlist.shortlist) ? universeShortlist.shortlist : []);
-  if (!list.length) return { ok: false, reason: 'no shortlist' };
+  if (!list.length) {
+    // A completed scan with zero signals is different from a failed fetch.
+    // Publish the empty board once; never carry yesterday's orders forward.
+    if (opts.dryRun || !(universeShortlist?.scannedOk > 0)
+      || singaporeDateKey(universeShortlist.ts) !== singaporeDateKey()
+      || !(opts.replaceFreshScanBoard || opts.replacePreviousDayBoard)) {
+      return { ok: false, reason: 'no shortlist' };
+    }
+    dashboardPicksCache = { version: DASHBOARD_PICKS_VERSION, schemaVersion: 1,
+      dashTs: Date.now(), dashData: sanitizeDashDataForServer({}) };
+    saveDashboardPicksFile(dashboardPicksCache);
+    return { ok: true, summary: 'No qualifying setups', dashTs: dashboardPicksCache.dashTs };
+  }
   serverPicksGenerating = true;
   try {
     await refreshMarketRegime().catch(() => {}); // ensure signals below are tide-gated
@@ -9495,7 +9630,7 @@ async function generateServerPicksFromShortlist(opts = {}) {
       row.decisionSnapshots = {};
       for (const hz of ['short', 'medium', 'long']) {
         const sig = qs[hz] || {};
-        const snapshot = createDecisionSnapshot({
+        const snapshot = usesSetupExits(row) && row.hz === hz ? publishedSetupDecision(row, hz) : createDecisionSnapshot({
           ticker: t,
           horizon: hz,
           signal: sig,
@@ -9657,7 +9792,7 @@ async function generateServerPicksFromShortlist(opts = {}) {
             for (const hz of ['short', 'medium', 'long']) {
               const prior = r.decisionSnapshots && r.decisionSnapshots[hz];
               const sig = (tech && tech.quantSignal && tech.quantSignal[hz]) || {};
-              const snapshot = createDecisionSnapshot({
+              const snapshot = usesSetupExits(r) && r.hz === hz ? publishedSetupDecision(r, hz, prior?.asOf) : createDecisionSnapshot({
                 ticker: r.ticker,
                 horizon: hz,
                 asOf: prior && prior.asOf,
@@ -10401,6 +10536,7 @@ async function addTradesToHistory(trades) {
         hz + 'Target1', hz + 'Target2', hz + 'StopLoss', hz + 'TrailingSL',
         hz + 'Status', hz + 'PnlDollar', hz + 'PnlPct', hz + 'ExitPrice', hz + 'ExitReason',
         hz + 'Tp1Hit', hz + 'ExitTs', hz + 'SettledTs', hz + 'CurrentPrice', 'status', 'pnlDollar', 'pnlPct', 'currentPrice',
+        'decisionSnapshots', hz + 'DecisionId',
         'entryPending', 'entryFinalized', 'setupOneLot' // entry-finalisation state must survive re-records
       ]) {
         if (prev[f] !== undefined) trade[f] = prev[f];
@@ -10458,7 +10594,7 @@ async function addTradesToHistory(trades) {
   if (tradeHistory.length > HISTORY_MAX_SERVER) tradeHistory = tradeHistory.slice(0, HISTORY_MAX_SERVER);
   
   saveHistoryFile(tradeHistory);
-  try { evaluateSetupBookPauses(tradeHistory, { fills: readIbkrFillRows() }); } catch (e) {
+  try { evaluateSetupBookPauses(tradeHistory, { fills: readIbkrFillRows(), account: PAPER_ACCOUNT }); } catch (e) {
     console.warn('Setup-book auto-pause evaluation failed:', e && e.message);
   }
   return { accepted: accepted.length, skipped: trades.length - accepted.length, total: tradeHistory.length };
@@ -13255,7 +13391,7 @@ function migrateLegacyTightStops() {
   let refloored = 0;
   let reopened = 0;
   for (const h of tradeHistory) {
-    if (!isHistoryBuySellRecord(h)) continue;
+    if (!isHistoryBuySellRecord(h) || usesSetupExits(h)) continue;
     const hz = h.hz || 'short';
     const floor = HORIZON_MIN_PCT[hz] || HORIZON_MIN_PCT.short;
     const isSell = String(h.action || '').toLowerCase() === 'sell';
@@ -13517,7 +13653,8 @@ async function bootDashHistorySync() {
 // the service spins down without inbound traffic — the ibkr-bridge polling
 // every 15s doubles as the keep-alive, so keep the bridge running overnight.
 const PICKS_REFRESH_HOUR_SGT = Math.max(0, Math.min(23, parseInt(process.env.PICKS_REFRESH_HOUR_SGT || '6', 10) || 6));
-const SCAN_PRE_MINUTES_SGT = 4 * 60 + 45; // 04:45 SGT universe rescan
+// The US cash close is 05:00 SGT in winter. Don't freeze a partial session.
+const SCAN_PRE_MINUTES_SGT = Math.min(PICKS_REFRESH_HOUR_SGT * 60, 5 * 60 + 10);
 const PICKS_MAX_AGE_MS = Math.max(6, parseInt(process.env.PICKS_MAX_AGE_HOURS || '20', 10) || 20) * 60 * 60 * 1000;
 const SGT_OFFSET_MS = 8 * 60 * 60 * 1000;
 function singaporeParts(ms = Date.now()) {
@@ -13589,7 +13726,7 @@ async function scanSchedulerTick(boot = false) {
     const shortlistStale = !universeShortlist
       || (now - (universeShortlist.ts || 0)) > UNIVERSE_SHORTLIST_TTL_MS;
 
-    // Refresh the candidate universe ~daily, but only from 04:45 SGT onward.
+    // Refresh the candidate universe ~daily, after the US cash close.
     // A 20h TTL otherwise fires ~02:00 SGT and used to publish a fake morning board.
     if (shortlistStale && (sgtMinutes >= SCAN_PRE_MINUTES_SGT)) {
       console.log('Scheduler: universe shortlist stale → rescan (reason=', boot ? 'boot' : 'daily-shortlist', ')');
@@ -13597,8 +13734,7 @@ async function scanSchedulerTick(boot = false) {
         reason: boot ? 'boot' : 'daily-shortlist',
         publishFreshBoard: picksTs <= 0 || singaporeDateKey(picksTs) !== todayKey,
       });
-      // Fall through: still regen picks from the current shortlist so the morning
-      // board updates even while the heavy universe scan is running.
+      return;
     }
 
     const pastRefreshHour = sgtMinutes >= PICKS_REFRESH_HOUR_SGT * 60;
@@ -13608,12 +13744,14 @@ async function scanSchedulerTick(boot = false) {
     const beforeDailyRelease = picksGeneratedBeforeDailyRelease(picksTs, now);
     const needsDailyRefresh = newSgtDay || beforeDailyRelease;
 
-    // 04:45 SGT (or overdue): refresh the universe pool on a new SGT day so
-    // we are not re-ranking yesterday's shortlist into the same top-5 forever.
-    // Runs BEFORE the 06:00 picks regen so the board is built from fresh candidates.
-    if (pastScanTime && needsDailyRefresh && !shortlistStale && !universeScanState.running) {
-      console.log('Scheduler: new SGT morning (04:45+) → universe rescan for fresh candidates');
+    // One completed morning scan is enough until release. Repeated ticks
+    // must not start another full vendor download while waiting for 06:00.
+    const scanTime = singaporeParts(universeShortlist?.ts || 0);
+    if (pastScanTime && needsDailyRefresh && (scanTime.key !== todayKey
+      || scanTime.hour * 60 + scanTime.minute < SCAN_PRE_MINUTES_SGT)) {
+      console.log('Scheduler: new SGT morning → universe rescan for fresh candidates');
       runUniverseScan({ reason: 'morning', publishFreshBoard: true });
+      return;
     }
 
     // Morning regeneration — overdue is a retry condition, not permission to
@@ -13668,13 +13806,14 @@ async function scanSchedulerTick(boot = false) {
   } catch (e) { console.warn('scanSchedulerTick:', e.message); }
 }
 
-function readLiveAi10(date) {
+function readLiveAi10(date, requireSession = false) {
   const { namesFromBody, SECTORS } = require('./lib/strategy/danelfin-sweep');
   const dir = path.join(DATA_DIR, 'danelfin-live');
   const file = path.join(dir, `${date}-ai10.json`);
   if (!fs.existsSync(file)) return null;
   let body;
   try { body = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; }
+  if (requireSession && !body?.[date]) return null;
   const parsed = namesFromBody(body);
   if (!parsed.capped) return { names: parsed.names, scores: parsed.scores, truncated: false };
   const names = [];
@@ -13684,6 +13823,7 @@ function readLiveAi10(date) {
     if (!fs.existsSync(sectorFile)) return null;
     let sectorBody;
     try { sectorBody = JSON.parse(fs.readFileSync(sectorFile, 'utf8')); } catch (_) { return null; }
+    if (requireSession && !sectorBody?.[date]) return null;
     const sectorParsed = namesFromBody(sectorBody);
     if (sectorParsed.capped) return { names: [], scores: {}, truncated: true };
     for (const name of sectorParsed.names) {
@@ -13914,8 +14054,9 @@ app.post('/api/dashboard/picks/regen', express.json({ limit: '32kb' }), async (r
     }
     const body = req.body || {};
     const forceUniverse = body.forceUniverse === true || req.query.forceUniverse === '1';
-    if (forceUniverse && !universeScanState.running) {
-      runUniverseScan({ reason: 'manual-regen' });
+    if (forceUniverse || universeScanState.running) {
+      if (!universeScanState.running) runUniverseScan({ reason: 'manual-regen', publishFreshBoard: true });
+      return res.json({ ok: false, reason: 'universe scan running', universeScanStarted: true });
     }
     if (!universeShortlistTickers().length && !universeScanState.running) {
       runUniverseScan({ reason: 'regen-no-shortlist' });
@@ -14137,8 +14278,14 @@ function enforceMinRiskReward(e, tp1, tp2, sl, isSell, _minRR = PICKS_MIN_RR) {
   return { tp1, tp2, sl };
 }
 
+// The generic horizon floors would turn a 1-ATR target into an unrelated
+// percentage target, and invent a runner for full-exit setups.
+function usesSetupExits(trade) {
+  return EVIDENCE_SETUPS[trade?.setupId]?.kind === 'mean_reversion';
+}
+
 function fixHistoryRecordMinRR(trade) {
-  if (!trade || !trade.ticker) return trade;
+  if (!trade || !trade.ticker || usesSetupExits(trade)) return trade;
   const hz = trade.hz || 'short';
   const isSell = String(trade.action || '').toLowerCase() === 'sell';
   const e = parseFloat(trade[hz + 'Entry'] || trade.entry);
@@ -15682,16 +15829,19 @@ function tradeEventSnapshot(h, hz, extra) {
   const entryMs = Date.parse(h.entryDate || h.timestamp || Date.now());
   const keyDay = singaporeToDateString(Number.isFinite(entryMs) ? entryMs : Date.now());
   const act = ibkrHzAction(h, z);
+  const entry = parseFloat(h[z + 'Entry'] || h.entry) || null;
+  const levels = usesSetupExits(h) && EVIDENCE_SETUPS[h.setupId].horizon === z
+    ? rebaseSetupLevels(h.setupId, entry, h.setupLevels?.atr || h.setupInputs?.atr) : null;
   return {
     ticker: h.ticker,
     name: h.name || h.ticker,
     hz: z,
     // NEVER default Hold/unknown → buy (that mis-fired FSLR/BMY/CVX/MPC/HSBA/AIR).
     side: act === 'sell' ? 'sell' : (act === 'buy' ? 'buy' : null),
-    entry: parseFloat(h[z + 'Entry'] || h.entry) || null,
-    tp1: parseFloat(h[z + 'Target1'] || h.target1) || null,
-    tp2: parseFloat(h[z + 'Target2'] || h.target2) || null,
-    sl: parseFloat(h[z + 'StopLoss'] || h.stopLoss) || null,
+    entry,
+    tp1: levels ? levels.target1 : parseFloat(h[z + 'Target1'] || h.target1) || null,
+    tp2: levels ? levels.target2 : parseFloat(h[z + 'Target2'] || h.target2) || null,
+    sl: levels ? levels.stop : parseFloat(h[z + 'StopLoss'] || h.stopLoss) || null,
     trailSl: h[z + 'LiveTrailSL'] != null
       ? parseFloat(h[z + 'LiveTrailSL']) : null,
     sharesTotal: h[z + 'SharesTotal'] ?? null,
@@ -15724,7 +15874,7 @@ function tradeEventSnapshot(h, hz, extra) {
     setupAtr: Number(h.setupLevels?.atr || h.setupInputs?.atr) || null,
     setupStopAtr: Number(h.setupExits?.stopAtr) || null,
     setupPartial: h.setupExits?.partial === true,
-    setupTimeStopBars: Number(h.setupExits?.timeStopBars) || null,
+    setupTimeStopBars: EVIDENCE_SETUPS[h.setupId]?.amendedExits ? null : Number(h.setupExits?.timeStopBars) || null,
     ...(extra || {})
   };
 }
@@ -15836,6 +15986,8 @@ function shouldEmitIbkrEntry(trade, hz) {
   const setupId = trade.setupId;
   const setup = setupBookEnabled() && setupId ? EVIDENCE_SETUPS[setupId] : null;
   if (setup) {
+    if (usesSetupExits(trade) && trade.setupPublication?.policyVersions?.cohort === COHORT
+      && trade.decisionSnapshots?.[z]?.decision?.eligible !== true) return false;
     if (isSetupPaused(setupId)) {
       console.log('IBKR entry skipped (setup paused):', snap.key, setupId);
       return false;
@@ -17710,7 +17862,7 @@ app.post('/api/ibkr/report', (req, res) => {
     if (!r || !r.execId) { skipped++; continue; }
     // Late commissionReport (arrives after execDetails) — patch existing fill.
     if (r.kind === 'commission' || (r.commission != null && !(Number(r.qty) > 0))) {
-      if (!(Number(r.commission) >= 0) && !(Number(r.commission) < 0)) { skipped++; continue; }
+      if (r.commission == null || r.commission === '' || !Number.isFinite(Number(r.commission))) { skipped++; continue; }
       commissionPatches.push({
         execId: String(r.execId),
         account: resolveAccountId(r.account || req.body.account, PAPER_ACCOUNT),
@@ -17760,7 +17912,8 @@ app.post('/api/ibkr/report', (req, res) => {
       quoteSource: r.quoteSource ? String(r.quoteSource) : null,
       orderType: r.orderType ? String(r.orderType) : null,
       orderSubmittedAt: r.orderSubmittedAt || null,
-      implementationShortfallBps: Number.isFinite(Number(r.implementationShortfallBps))
+      implementationShortfallBps: r.implementationShortfallBps != null && r.implementationShortfallBps !== ''
+        && Number.isFinite(Number(r.implementationShortfallBps))
         ? Number(r.implementationShortfallBps) : null,
       multiplier: r.multiplier != null ? Number(r.multiplier) : undefined,
       ibSymbol: r.ibSymbol ? String(r.ibSymbol) : undefined,
@@ -17785,9 +17938,10 @@ app.post('/api/ibkr/report', (req, res) => {
       row.role = 'flatten';
     }
     row = quarantineFillForLedger(row);
-    if (r.commission != null && Number.isFinite(Number(r.commission))) {
+    if (r.commission != null && r.commission !== '' && Number.isFinite(Number(r.commission))) {
       row.commission = Number(r.commission);
       row.commissionCcy = String(r.commissionCcy || r.currency || 'USD');
+      if (r.estimated === true || r.commissionSrc === 'ibkr-pro-schedule') row.commissionSrc = 'ibkr-pro-schedule';
     }
     if (r.ibRealizedPnl != null && Number.isFinite(Number(r.ibRealizedPnl))) {
       row.ibRealizedPnl = Number(r.ibRealizedPnl);
@@ -17833,9 +17987,11 @@ app.post('/api/ibkr/report', (req, res) => {
         for (const row of rows) {
           const ref = fillAccountOf(row) + ':' + String(row.execId || '').toLowerCase();
           const pending = _pendingIbkrCommissions.get(ref);
-          if (!pending || row.commission != null) continue;
+          if (!pending || (row.commission != null && (pending.estimated || row.commissionSrc !== 'ibkr-pro-schedule'))) continue;
           row.commission = pending.commission;
           row.commissionCcy = pending.commissionCcy;
+          if (pending.estimated) row.commissionSrc = 'ibkr-pro-schedule';
+          else delete row.commissionSrc;
           if (pending.ibRealizedPnl != null) row.ibRealizedPnl = pending.ibRealizedPnl;
           _pendingIbkrCommissions.delete(ref);
           commissionsPatched++;
@@ -17850,6 +18006,10 @@ app.post('/api/ibkr/report', (req, res) => {
   }
   if (stored || commissionsPatched) {
     try { quarantineGhostFlatsAsErrorTrades(); } catch (_) {}
+    if (setupBookEnabled()) {
+      try { evaluateSetupBookPauses(tradeHistory, { fills: readIbkrFillRows(), account: PAPER_ACCOUNT }); }
+      catch (e) { console.warn('Setup pause evaluation after IB report:', e.message); }
+    }
     auditLog('ibkr_fills', { stored, skipped, commissionsPatched });
   }
   try {
@@ -17930,23 +18090,39 @@ function capitalPromotionEvidence() {
       && run.policyVersions.exit === EXIT_POLICY_VERSION
       && run.policyVersions.costs === COST_MODEL_VERSION);
     const generatedAt = Date.parse(report.generatedAt || 0);
-    canonicalReportPass = Number.isFinite(generatedAt) && Date.now() - generatedAt <= 7 * 86400000
+    canonicalReportPass = generatedAt <= Date.now() && Date.now() - generatedAt <= 7 * 86400000
       && Array.isArray(report.methodology && report.methodology.tickers)
       && report.methodology.tickers.length >= 40
       && [...requiredKeys].every(key => reportKeys.has(key))
       && versionsMatch
       && report.runs.every(run => run.promotion && run.promotion.pass);
   } catch (_) {}
-  const stageStartedAt = Date.parse(capitalPromotionState.stageStartedAt || 0);
-  const entries = readIbkrFillRows().filter(row => row && row.role === 'entry'
+  const stageStartedAt = Date.parse(capitalPromotionState.stageStartedAt);
+  const fills = readIbkrFillRows();
+  const canary = ['canary25', 'canary50', 'full'].includes(capitalPromotionState.stage);
+  const entries = fills.filter(row => row && row.role === 'entry'
+    && (canary ? isLiveAccountId(row.account) : row.account === PAPER_ACCOUNT)
     && !row.synthetic && !row.recon && !row.errorTrade && row.decisionId
-    && (!Number.isFinite(stageStartedAt) || Date.parse(row.time || 0) >= stageStartedAt));
+    && Date.parse(row.time) >= stageStartedAt && Date.parse(row.time) <= Date.now());
   const sessionDays = new Set(entries.map(row => String(row.time || '').slice(0, 10)).filter(Boolean));
   const shortfalls = entries
     .filter(row => row.implementationShortfallBps != null && row.implementationShortfallBps !== '')
     .map(row => Number(row.implementationShortfallBps))
     .filter(Number.isFinite);
-  const recon = loadIbkrReconReport();
+  const recon = loadIbkrReconReport(PAPER_ACCOUNT);
+  let report = null;
+  try {
+    report = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'strategy-validation.json'), 'utf8'));
+  } catch (_) { /* No independent validation: live promotion stays blocked. */ }
+  const strategy = strategyReadiness({
+    history: tradeHistory, fills, recon, report,
+    since: canary ? Date.parse(capitalPromotionState.paperStartedAt) : stageStartedAt,
+  });
+  const liveAccounts = new Set(entries.map(entry => entry.account));
+  const liveRecon = canary && liveAccounts.size === 1 ? loadIbkrReconReport(entries[0].account) : null;
+  const liveInSync = !canary || (snapshotIsFresh(liveRecon) && liveRecon.inSync === true
+    && liveRecon.ordersChecked === true && liveRecon.positionsComplete === true
+    && liveRecon.correctivePending === 0 && liveAccounts.has(liveRecon.account));
   const decisionIds = new Set();
   for (const row of tradeHistory) {
     for (const snap of Object.values(row && row.decisionSnapshots || {})) {
@@ -17955,9 +18131,11 @@ function capitalPromotionEvidence() {
   }
   return {
     canonicalReportPass,
-    reconciled: !!(recon && recon.inSync),
+    strategy,
+    reconciled: !!(recon && recon.inSync && liveInSync),
     integrityBreaches: recon ? Number(recon.errors || 0) + Number(recon.untrackedIb || 0) : 1,
-    drawdownPct: Number(riskState.brokerDrawdownPct ?? riskState.drawdownPct) || 0,
+    drawdownPct: riskState.brokerDrawdownPct ?? null,
+    riskBlocked: isNewEntryRiskBlocked(),
     shadowDecisions: decisionIds.size,
     paperSessions: sessionDays.size,
     paperFills: entries.length,
@@ -17987,6 +18165,7 @@ app.post('/api/risk/promotion/advance', (req, res) => {
   capitalPromotionState = {
     ...capitalPromotionState,
     stage: result.target,
+    paperStartedAt: result.current === 'paper' ? capitalPromotionState.stageStartedAt : capitalPromotionState.paperStartedAt,
     stageStartedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     promotedBy: req.authUser
@@ -20611,7 +20790,7 @@ app.post('/api/history/refresh-pnl', express.json(), async (req, res) => {
   if (!_rrRefloored) {
     let rrFixed = 0;
     for (const h of tradeHistory) {
-      if (!isHistoryBuySellRecord(h)) continue;
+      if (!isHistoryBuySellRecord(h) || usesSetupExits(h)) continue;
       const isSell = String(h.action || '').toLowerCase() === 'sell';
       for (const hz of ['short', 'medium', 'long']) {
         const isPrimary = (h.hz || 'short') === hz;
@@ -21593,6 +21772,10 @@ module.exports = {
   ibkrModelOpenQtyForHistory,
   isLiveAuthorizedServerExit,
   liveSignalFlipExit,
+  serverPicksToHistoryRecords,
+  buildShortlistFromRows,
+  scanSchedulerTick,
+  fixHistoryRecordMinRR,
   tradeEventSnapshot,
   writeOpenRowAction,
   isOpenRowLatched,

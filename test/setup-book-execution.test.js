@@ -92,7 +92,7 @@ test('COMMODITIES_MEDIUM_MR is 50/50 then runner stop equals actual fill', () =>
   const decision = setupExitDecision(
     'COMMODITIES_MEDIUM_MR',
     state,
-    [bar({ h: 109, l: 104.9, c: 105 })],
+    [bar({ o: 106, h: 109, l: 104.9, c: 105 })],
     0,
   );
   assert.deepEqual(decision, { action: 'exit', price: 105, reason: 'runner_stop' });

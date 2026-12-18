@@ -77,6 +77,16 @@ test('estimated entry cost is not proof of a broker fill, even with matching sha
   assert.equal(review[0].reason, 'Estimated entry');
 });
 
+test('matching quantities cannot validate a repriced or synthetic fill', () => {
+  const lot = { entryQty: 100, exitQty: 100, openQty: 0 };
+  const { model, review } = partitionLedger([
+    { ...lot, fills: [{ priceCorrectedFrom: 112 }] },
+    { ...lot, fills: [{ synthetic: true }] }
+  ]);
+  assert.equal(model.length, 0);
+  assert.deepEqual(review.map(t => t.reason), ['Corrected price needs execution', 'Unverified fill']);
+});
+
 test('do not resurrect an unrelated sibling, reversed or partial pre-release position', () => {
   const held = { row: { closed: true, preReleaseCancelled: true, contract, qtyTotal: 2100, side: 'buy' },
     posInDir: 2100, orders: [] };

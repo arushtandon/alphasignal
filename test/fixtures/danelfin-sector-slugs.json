@@ -3,7 +3,7 @@
   "parameter": "sector",
   "format": "slug",
   "note": "Ranking filter uses the same slug strings. Do not send display names or numeric ids.",
-  "exampleUrl": "https://apirest.danelfin.com/ranking?date=2024-01-02&sector=utilities",
+  "exampleUrl": "/ranking?date=2024-01-02&sector=utilities",
   "slugs": [
     "communication-services",
     "consumer-discretionary",

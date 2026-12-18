@@ -246,6 +246,8 @@ test('capital promotion is evidence-gated and auto-reverts on integrity breach',
     drawdownPct: 2,
     paperSessions: 20,
     paperFills: 100,
+    strategy: { pass: true },
+    riskBlocked: false,
     avgShortfallBps: 10,
     shortfallCoverage: 0.9,
     modeledShortfallBps: 25
@@ -253,6 +255,8 @@ test('capital promotion is evidence-gated and auto-reverts on integrity breach',
   const result = evaluateStagePromotion({ stage: 'paper' }, evidence);
   assert.equal(result.allowed, true);
   assert.equal(result.target, 'canary25');
+  assert.equal(evaluateStagePromotion({ stage: 'paper' }, { ...evidence, strategy: null }).allowed, false);
+  assert.equal(evaluateStagePromotion({ stage: 'paper' }, { ...evidence, drawdownPct: null }).allowed, false);
   assert.equal(evaluateStagePromotion({ stage: 'paper' }, {
     ...evidence, avgShortfallBps: null, shortfallCoverage: 0
   }).allowed, false);

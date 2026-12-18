@@ -523,22 +523,23 @@ footer{grid-column:2;grid-row:2;text-align:center;padding:1.5rem 1.5rem 3.5rem;b
       if (!el) return;
       var cards = body.cards || [];
       var warn = body.capped ? ' WARNING: AI 10 list returned 100 names and is capped.' : '';
-      var lines = cards.map(function (card) {
-        var pnl = card.model && card.model.pnl != null ? (' $' + Math.round(card.model.pnl)) : '';
-        return card.horizon + ' ' + card.ticker + ' ' + (card.status || '') + pnl;
+      var details = el.querySelector('details') || document.createElement('details');
+      var summary = document.createElement('summary');
+      summary.textContent = 'Danelfin forward test · ' + cards.length + ' historical and open model ideas · orders off' + warn;
+      details.replaceChildren(summary);
+      cards.forEach(function (card) {
+        var pnl = card.model && card.model.pnl != null ? (' · model $' + Math.round(card.model.pnl)) : '';
+        var item = document.createElement('div');
+        item.textContent = [card.signalDate, card.horizon, card.ticker, card.status].filter(Boolean).join(' · ') + pnl;
+        details.appendChild(item);
       });
-      el.textContent = (body.label || 'Danelfin + AlphaSignal: not validated, forward test')
-        + (body.date ? ' ' + body.date : '')
-        + ' · ' + cards.length + ' watch cards'
-        + ' · orders off'
-        + warn
-        + (lines.length ? ' · ' + lines.join(', ') : '');
+      if(!details.parentNode)el.replaceChildren(details);
     }).catch(function () {});
   }
   loadDanelfinBudget();
   loadDanelfinSignals();
   setInterval(loadDanelfinBudget, 60000);
-  setInterval(loadDanelfinSignals, 60000);
+  setInterval(loadDanelfinSignals, 15 * 60000);
 })();
 </script>
 
@@ -582,7 +583,7 @@ footer{grid-column:2;grid-row:2;text-align:center;padding:1.5rem 1.5rem 3.5rem;b
     <div id="pane-dashboard" class="pane vis">
       <div class="dash-header">
         <h2>Global market picks</h2>
-        <p>Top 5 long &amp; short opportunities across the full research universe, ranked by AI composite score</p>
+        <p>Daily recommendations that passed the strategy filters</p>
         <div class="dash-ts" id="dashTs">Loading...</div>
         <div id="danelfinBudget" style="margin-top:6px;font-size:11px;font-family:'DM Mono',monospace;color:var(--m1)">Danelfin budget: …</div>
         <div id="danelfinSignals" style="margin-top:8px;font-size:11px;font-family:'DM Mono',monospace;color:var(--m1)">Danelfin + AlphaSignal: not validated, forward test</div>
@@ -603,6 +604,7 @@ footer{grid-column:2;grid-row:2;text-align:center;padding:1.5rem 1.5rem 3.5rem;b
         <button class="btn" style="font-size:10px;padding:4px 10px;margin-bottom:1px;margin-left:6px" onclick="exportRecommendedTrades()" title="Download all recommended Buy/Sell picks across every timeframe (entry, TP1/TP2, stop-loss, score) as an Excel-ready CSV">⬇ Export Excel</button>
       </div>
       <div id="dashStatus"></div>
+      <section id="dailyResearch" hidden style="margin:10px 0 18px;padding:12px;border:1px solid var(--b1);border-radius:8px;line-height:1.65;font-size:12px"></section>
       <div id="hzShort" class="hz-pane">
         <div class="side-label buy-label">▲ Long / Buy Setups</div>
         <div id="hzShortBuy"></div>
@@ -714,6 +716,10 @@ footer{grid-column:2;grid-row:2;text-align:center;padding:1.5rem 1.5rem 3.5rem;b
           <div id="ibkrMtmStamp" style="font-size:9px;color:var(--m2);font-family:'DM Mono',monospace;margin-top:3px">MTM: —</div>
         </div>
         <button class="btn" style="font-size:10px;padding:4px 10px" onclick="renderIbkr(true,'paper')">↻ Refresh</button>
+      </div>
+      <div id="paperReadiness" style="margin:8px 0 16px;font-size:12px;line-height:1.6">
+        <button class="btn" onclick="checkPaperReadiness()">Check live readiness</button>
+        <span id="paperEvidence" role="status"></span>
       </div>
       <div id="ibkrContent"><div class="emp"><div class="emp-a">α</div><p>Loading IBKR executions…</p></div></div>
     </div>
@@ -1942,6 +1948,24 @@ function ibkrTradesUrl(kind, era, view) {
   if (view === 'mtm' || view === 'positions') url += '&view=' + view;
   return url;
 }
+async function checkPaperReadiness(){
+  const box=document.getElementById('paperEvidence');
+  box.textContent='Checking evidence…';
+  try{
+    const r=await fetch('/api/risk/promotion',{cache:'no-store'});
+    if(!r.ok)throw new Error('Unavailable');
+    const data=await r.json(), strategy=data.evidence.strategy;
+    const names={independentValidation:'independent validation',profitFactor:'after-cost PF > 1.30',
+      maxDrawdown:'drawdown < 10%',regimeExpectancy:'positive expectancy in all regimes',
+      verifiedPaper:'100 profitable-on-average paper closes',distinctSignalDates:'20 signal dates',
+      brokerSnapshot:'fresh matching positions and orders',ledger:'verified ledger'};
+    const missing=Object.keys(names).filter(k=>strategy.checks[k]!==true).map(k=>names[k]);
+    const paper=strategy.paper;
+    box.textContent='Checked '+new Date().toLocaleTimeString()+' · '+paper.trades+' verified closes across '
+      +paper.signalDates+' signal dates · '+(missing.length?'Blocked: '+missing.join(', ')
+        :data.next.allowed?'Evidence passed; manual review required.':'Other capital checks still block promotion.');
+  }catch(_){box.textContent='Evidence unavailable. Live readiness not verified.';}
+}
 function syncIbkrBookChrome(d, kind) {
   kind = ibkrBookKind(kind || (d && d.book));
   const pfx = ibkrBookPfx(kind);
@@ -1957,6 +1981,7 @@ function syncIbkrBookChrome(d, kind) {
       const counts = d && d.eraCounts;
       const n = counts ? (counts[_ibkrEra] || 0) : null;
       const title = document.getElementById('ibkrPaneTitle');
+      document.getElementById('paperReadiness').hidden=_ibkrEra==='old';
       if (title) title.textContent = _ibkrEra === 'old' ? 'IBKR old' : 'IBKR new';
       sub.textContent = (_ibkrEra === 'old'
         ? 'Old logic · previous engine, including current-engine cells'
@@ -4194,11 +4219,57 @@ function dashHasPicks(data){
   });
 }
 
+function renderDailyResearch(scan){
+  const box=document.getElementById('dailyResearch');
+  if(!box)return;
+  box.replaceChildren();
+  box.hidden=!scan;
+  if(!scan)return;
+  function line(parent,tag,text){
+    const el=document.createElement(tag);
+    el.textContent=text;
+    parent.appendChild(el);
+  }
+  line(box,'strong','Danelfin US · Daily research ideas · '+scan.day+' SGT · No orders');
+  const daily=scan.danelfin;
+  if(!daily){
+    line(box,'div','No complete AI 10 ranking matched the latest US close.');
+  }else{
+    line(box,'div','AI score 10/10 on '+daily.date+' · Reference close in USD · Not validated for trading');
+    const labels={short:['Short','Technical','sentiment','5 sessions'],
+      medium:['Medium','Technical','fundamental','63 sessions'],
+      long:['Long','Fundamental','low risk','12–1 month momentum']};
+    Object.keys(labels).forEach(function(hz){
+      const [term,a,b,period]=labels[hz];
+      const ideas=daily.ideas.filter(row=>row.horizon===hz);
+      line(box,'div',term+' term · '+(ideas.length?'Ranked by '+a.toLowerCase()+' and '+b:'No qualifying new ideas'));
+      ideas.forEach(function(row,i){
+        line(box,'div',(i+1)+'. '+row.symbol+' · $'+row.close.toFixed(2)+' · '+a+' '+row.first+'/10 · '+b+' '+row.second+'/10 · +'+row.gain+'% ('+period+')');
+      });
+    });
+  }
+  line(box,'strong','Technical watchlist · Research only');
+  if(!scan.watch.length)line(box,'div','No fresh breakouts or confirmed reversals passed the watchlist filters.');
+  scan.watch.forEach(function(row,i){
+    const why=row.strategy==='trend'
+      ? '20-session breakout · '+row.score+'% relative strength over 63 sessions'
+      : 'Oversold rebound above prior high · '+row.score+' ATR move';
+    line(box,'div',(i+1)+'. '+row.symbol+' · '+row.market+' · '+why+' · close '+row.signalDate);
+  });
+  const details=document.createElement('details');
+  line(details,'summary',scan.scanned+' of '+scan.total+' symbols scored · Main reasons recommendations were filtered');
+  scan.gates.forEach(function(g){
+    line(details,'div',g.market+' '+g.horizon+' · '+g.count+'/'+g.scanned+' · '+(g.gate==='regime'?'Market volatility or trend filter':g.gate));
+  });
+  box.appendChild(details);
+}
+
 async function fetchServerDashPicks(){
   try{
     const r=await fetch('/api/dashboard/picks?t='+Date.now(),{cache:'no-store',headers:{'Cache-Control':'no-cache'}});
     if(!r.ok)return null;
     const d=await r.json();
+    renderDailyResearch(d&&d.scan);
     if(!d||!d.dashData)return null;
     if(window.ST)ST.sellPicksDisabled=!!d.sellPicksDisabled;
     if(Array.isArray(d.disabledBrackets)) window._disabledBrackets = d.disabledBrackets;
@@ -4375,7 +4446,7 @@ async function loadDashboard(force=false){
       const dashTsEl=document.getElementById('dashTs');
       if(dashTsEl){
         dashTsEl.textContent=server.dashTs
-          ? ('No picks in cache · '+new Date(server.dashTs).toLocaleString()+' — click Refresh picks to generate')
+          ? ('No qualifying recommendations · '+new Date(server.dashTs).toLocaleString())
           : 'No picks in cache — click Refresh picks to generate';
       }
       return;
@@ -4408,8 +4479,8 @@ async function forceRefreshPicks(opts){
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({ forceUniverse:!!forceUniverse, allowRepeat:!!allowRepeat, force:true })
     }).then(x=>x.json()).catch(()=>null);
-    if(r && r.ok===false && r.reason==='no shortlist — universe scan started'){
-      if(dashTsEl) dashTsEl.textContent='No shortlist yet — universe scan started. This can take 5–15 min…';
+    if(r && r.ok===false && (r.universeScanStarted || r.reason==='no shortlist — universe scan started')){
+      if(dashTsEl) dashTsEl.textContent='Scanning the universe. This can take 5–15 min…';
       pollUniverseScan();
       return;
     }

@@ -42,3 +42,13 @@ test('engine confidence 58 does not publish even when the cell win rate is what 
   assert.notEqual(row.action, 'Buy');
   assert.equal(row.longGateReason, 'Conf 58% < 62%');
 });
+
+test('a high score cannot rescue a missing or insufficient first target', () => {
+  for (const longTarget1 of ['', '110.99']) {
+    const row = { ...engineRow(80), ticker: '4568.T', longTarget1 };
+    applyCurrentEnginePlan(row, SETUPS.JAPAN_LONG_ENGINE);
+    assert.equal(row.longAction, 'Hold');
+    assert.equal(row.longGateReason, 'RR < 1.1');
+    assert.equal(row.longTarget1, longTarget1);
+  }
+});

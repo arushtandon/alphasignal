@@ -128,8 +128,31 @@ test('Japan medium MR live and backtest share one signal/exit function', () => {
     const plan = setupEntryPlan('JAPAN_MEDIUM_MR', context, signalIndex);
     const replay = simulateSetupTrade('JAPAN_MEDIUM_MR', context, signalIndex);
     assert.equal(plan.exits.partial, false);
-    assert.equal(plan.exits.timeStopBars, 21);
+    assert.equal(plan.exits.timeStopBars, null);
     assert.deepEqual(replay.plan, plan);
+  }
+});
+
+test('MR stop fills at the worse opening price on a gap, including a breakeven runner', () => {
+  const state = { entry: 100, entryIndex: 0, stop: 95, target1: 104 };
+  const gap = [{ o: 89, l: 87, h: 108, c: 101 }];
+  assert.deepEqual(setupExitDecision('JAPAN_MEDIUM_MR', state, gap, 0),
+    { action: 'exit', reason: 'stop', price: 89 });
+  assert.deepEqual(setupExitDecision('US_SHORT_MR', { ...state, tp1Hit: true }, gap, 0),
+    { action: 'exit', reason: 'runner_stop', price: 89 });
+});
+
+test('amended and standard research simulators both account for a gap through a long stop', () => {
+  const { simulateTrade } = require('../lib/research/mean-reversion');
+  const { simulateAmendedMeanReversion } = require('../lib/research/exit-amendment');
+  const source = bars(20);
+  source.push({ o: 100, h: 101, l: 99, c: 100 }, { o: 88, h: 112, l: 87, c: 110 });
+  for (const [simulate, setup] of [[simulateTrade, SETUPS.US_SHORT_MR],
+    [simulateAmendedMeanReversion, SETUPS.JAPAN_MEDIUM_MR]]) {
+    const result = simulate(source, 19, { ...setup, target: 'one_atr' }, { market: setup.market });
+    assert.equal(result.status, 'stop');
+    assert.equal(result.exitIndex, 21);
+    assert.ok(result.ret < -0.12, 'full 12% gap loss plus costs');
   }
 });
 

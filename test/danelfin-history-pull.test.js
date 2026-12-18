@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { DANELFIN_HOST } = require('../lib/integrations/danelfin-client');
 const {
   monthEndDates, weekEndDates, buyHistoryPlan, runBuyHistory, runCappedSectorSplit, historyView, SECTORS, readCheckpoint,
   octoberCompletionPlan, researchSpendAllowed, CAPPED_WEEK_ENDS, DOCUMENTED_SECTOR_SLUGS,
@@ -44,7 +45,7 @@ test('sector ranking param uses documented slug format from Danelfin docs', () =
   });
   assert.equal(
     url,
-    'https://apirest.danelfin.com/ranking?date=2025-01-03&aiscore=10&sector=communication-services&fields=aiscore%2Cfundamental%2Ctechnical%2Csentiment%2Clow_risk'
+    `https://${DANELFIN_HOST}/ranking?date=2025-01-03&aiscore=10&sector=communication-services&fields=aiscore%2Cfundamental%2Ctechnical%2Csentiment%2Clow_risk`
   );
   assert.ok(!/sector=Communication/.test(url));
   assert.ok(!/sector=10\b/.test(url));
